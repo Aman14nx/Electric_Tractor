@@ -1,8 +1,31 @@
 import 'dart:async';
 import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
-void main() {
+import 'package:flutter/services.dart';
+
+
+import 'navigation.dart';
+import 'left_body.dart';
+import 'right_body.dart';
+
+import 'gamepad_indicator.dart'; // still imported if you use it elsewhere
+import 'gamepad_service.dart';
+import 'zigmo_service.dart'; // NEW: ZIGMO USB-serial listener
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  // Start ZIGMO (non-blocking; returns false if not found)
+  ZigmoService.instance.start(
+    preferredPortName: 'COM3',  // <-- set your port here
+    baud: 152000,               // <-- your required baud
+  );
+
+  // Start the controller listener once before building the app.
+  await GamepadService.instance.start();
+
   runApp(const TractorApp());
 }
 
@@ -13,740 +36,787 @@ class TractorApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
-      title: 'Smart Tractor UI Demo',
+      title: 'Smart Tractor UI',
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.green),
         useMaterial3: true,
       ),
-      home: const DashboardScreen(),
+      home: const HomeShell(),
+
+      // Non-invasive overlay: keeps your routes/UI intact.
+      // Uses a local, click-through overlay so it doesn't block the nav bar.
+      builder: (context, child) => Stack(
+        children: [
+          if (child != null) child,
+          const _ControllerOverlay(), // top-center, click-through, sticky name
+          const _ZigmoOverlay(),     // top-right ZIGMO status chip
+          // If you prefer your external indicator, replace lines above with:
+          // GamepadIndicator(),
+        ],
+      ),
     );
   }
 }
 
-class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key});
+/// Central state container for the demo.
+/// Keeps telemetry + joystick mock and updates them on a timer.
+/// Layout: left (25%) + right (75%).
+class HomeShell extends StatefulWidget {
+  const HomeShell({super.key});
 
   @override
-  State<DashboardScreen> createState() => _DashboardScreenState();
+  State<HomeShell> createState() => _HomeShellState();
 }
 
-class _DashboardScreenState extends State<DashboardScreen>
-    with SingleTickerProviderStateMixin {
-  // Mock telemetry state
-  double speedMph = 0; // live speed
+class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMixin {
+  // ---- Telemetry / UI state ----
+  double speedMph = 0;
   int rpm = 0;
   double batteryPct = 0.76; // 76%
   double linkQuality = 0.82; // 82%
   bool eStop = false;
   String mode = 'Field'; // Field | Road
-
-  // Speed presets
   final List<int> presets = [2, 5, 8, 12, 15];
-  int selectedPresetIdx = 1; // default: 5 mph
+  int selectedPresetIdx = 1;
 
-  // Demo "camera" state
-  bool _front = true;
+  // Temperature (°C) for left panel
+  double tempC = 24.3;
+
+  // Camera demo
+  bool frontCam = true;
+
+  // Joystick state
+  bool jsConnected = false;
+  String lastButton = '—';
+  double axisLX = 0, axisLY = 0, axisRX = 0, axisRY = 0;
+  double deadzone = 0.08;
+  bool invertY = true;
 
   Timer? _tick;
   final _rng = Random();
 
+  // Listen to controller events -> mirror into our UI state
+  late final VoidCallback _pressedListener;
+  late final VoidCallback _connectedListener;
+
+  // subscription to ZIGMO events + connection listener
+  StreamSubscription? _zigSub;
+  late final VoidCallback _zigConnListener;
+
+  // keyboard focus node to catch 'R' key while E-STOP active
+  final FocusNode _focusNode = FocusNode();
+
   @override
   void initState() {
     super.initState();
-    // Simulate telemetry updates every 300 ms
-    _tick = Timer.periodic(const Duration(milliseconds: 300), (_) {
-      if (mounted) {
-        setState(() {
-          // Simulate speed drifting toward selected preset unless E-STOP
-          final target = eStop ? 0.0 : presets[selectedPresetIdx].toDouble();
-          speedMph += (target - speedMph) * 0.25 + (_rng.nextDouble() - 0.5) * 0.2;
-          speedMph = speedMph.clamp(0.0, 20.0).toDouble();
 
-          // RPM roughly proportional to speed
-          rpm = (speedMph * 220 + _rng.nextInt(30)).round();
+    // Mirror last pressed button from the service
+    _pressedListener = () {
+      final pressed = GamepadService.instance.lastPressed.value;
+      if (pressed != null) {
+        setState(() => lastButton = pressed);
+      }
+    };
+    GamepadService.instance.lastPressed.addListener(_pressedListener);
 
-          // Slight battery drain
-          batteryPct = max(0, batteryPct - 0.0008);
+    // Mark connected if the service has a name
+    _connectedListener = () {
+      final name = GamepadService.instance.connectedName.value;
+      final connected = name != null && name.isNotEmpty;
+      if (connected != jsConnected) {
+        setState(() => jsConnected = connected);
+      }
+    };
+    GamepadService.instance.connectedName.addListener(_connectedListener);
 
-          // Link quality jitter
-          linkQuality =
-              (linkQuality + (_rng.nextDouble() - 0.5) * 0.02).clamp(0.0, 1.0).toDouble();
-        });
+    // show toast when ZIGMO connects/disconnects
+    _zigConnListener = () {
+      final connected = ZigmoService.instance.isConnected.value;
+      final name = ZigmoService.instance.portName ?? 'serial';
+      _showSnack(connected ? 'ZIGMO connected ($name)' : 'ZIGMO disconnected');
+    };
+    ZigmoService.instance.isConnected.addListener(_zigConnListener);
+
+    // Listen for ZIGMO key-fob events (1..4)
+    _zigSub = ZigmoService.instance.events.listen((ev) {
+      switch (ev.button) {
+        case ZigmoButton.one:
+          // Treat button 1 as E-STOP trigger (latch ON)
+          if (!eStop) setState(() => eStop = true);
+          setState(() => lastButton = 'FOB-1');
+          break;
+        case ZigmoButton.two:
+          setState(() => lastButton = 'FOB-2');
+          // Allow reset even when overlay is up
+          _confirmResetEstop();
+          break;
+        case ZigmoButton.three:
+          setState(() => lastButton = 'FOB-3');
+          break;
+        case ZigmoButton.four:
+          setState(() => lastButton = 'FOB-4');
+          break;
+        case ZigmoButton.unknown:
+          break;
       }
     });
+
+    _tick = Timer.periodic(const Duration(milliseconds: 300), (_) {
+      if (!mounted) return;
+      setState(() {
+        // speed follows selected preset unless E-STOP
+        final target = eStop ? 0.0 : presets[selectedPresetIdx].toDouble();
+        speedMph += (target - speedMph) * 0.25 + (_rng.nextDouble() - 0.5) * 0.2;
+        speedMph = speedMph.clamp(0.0, 20.0).toDouble();
+
+        rpm = (speedMph * 220 + _rng.nextInt(30)).round();
+        batteryPct = max(0, batteryPct - 0.0008);
+
+        linkQuality =
+            (linkQuality + (_rng.nextDouble() - 0.5) * 0.02).clamp(0.0, 1.0).toDouble();
+
+        // light temperature drift (bounds ~ -10..60 °C)
+        tempC = (tempC + (_rng.nextDouble() - 0.5) * 0.2).clamp(-10.0, 60.0);
+
+        // Keep axis mock for demo; let button come from real controller
+        if (jsConnected && _rng.nextDouble() < 0.1) {
+          axisLX = (_rng.nextDouble() * 2 - 1) * 0.2;
+          axisLY = (_rng.nextDouble() * 2 - 1) * 0.2 * (invertY ? -1 : 1);
+          axisRX = (_rng.nextDouble() * 2 - 1) * 0.2;
+          axisRY = (_rng.nextDouble() * 2 - 1) * 0.2 * (invertY ? -1 : 1);
+        }
+      });
+    });
+
+    // ensure we can capture keyboard shortcuts
+    // focus will be requested in build via Focus widget
   }
 
   @override
   void dispose() {
     _tick?.cancel();
+    GamepadService.instance.lastPressed.removeListener(_pressedListener);
+    GamepadService.instance.connectedName.removeListener(_connectedListener);
+
+    _zigSub?.cancel();
+    ZigmoService.instance.isConnected.removeListener(_zigConnListener);
+    ZigmoService.instance.stop();
+
+    _focusNode.dispose();
+
     super.dispose();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final app = Scaffold(
-      appBar: AppBar(
-        title: const Text('Smart Tractor'),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: Row(
-              children: [
-                const Icon(Icons.network_check),
-                const SizedBox(width: 6),
-                Text('${(linkQuality * 100).round()}%'),
-                const SizedBox(width: 12),
-                const Icon(Icons.battery_full),
-                const SizedBox(width: 6),
-                Text('${(batteryPct * 100).round()}%'),
-                const SizedBox(width: 12),
-                ModeChip(mode: mode, onTap: _toggleMode),
-                const SizedBox(width: 8),
-              ],
-            ),
-          )
-        ],
-      ),
-      body: LayoutBuilder(
-        builder: (context, c) {
-          final isWide = c.maxWidth > 900;
-
-          // Order so the camera tile sits visually central on wide screens
-          final tiles = <Widget>[
-            _card(_speedTile()),
-            _card(_batteryTile()),
-            _card(_cameraTile()),   // <— demo camera in the middle group
-            _card(_linkTile()),
-            _card(_rpmTile()),
-            _card(_controlsTile()), // E-STOP button is inside Controls now
-          ];
-
-          return Stack(
-            children: [
-              Padding(
-                padding: const EdgeInsets.all(16.0),
-                child: GridView.count(
-                  crossAxisCount: isWide ? 3 : 1,
-                  childAspectRatio: isWide ? 1.3 : 1.7,
-                  mainAxisSpacing: 16,
-                  crossAxisSpacing: 16,
-                  children: tiles,
-                ),
-              ),
-              // Red warning overlay when E-STOP active
-              if (eStop)
-                Positioned.fill(
-                  child: IgnorePointer(
-                    ignoring: false,
-                    child: Container(
-                      color: Colors.red.withOpacity(0.84),
-                      child: Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(Icons.warning_rounded,
-                                size: 96, color: Colors.white),
-                            const SizedBox(height: 16),
-                            const Text(
-                              'E-STOP ACTIVE',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 36,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            FilledButton(
-                              style: FilledButton.styleFrom(
-                                backgroundColor: Colors.white,
-                                foregroundColor: Colors.red,
-                              ),
-                              onPressed: _toggleEstop,
-                              child: const Text('RESET E-STOP'),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          );
-        },
-      ),
-    );
-
-    return app;
-  }
-
-  Widget _card(Widget child) {
-    return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: Padding(padding: const EdgeInsets.all(16), child: child),
-    );
-  }
-
-  Widget _speedTile() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Icon(Icons.speed, size: 24, color: Theme.of(context).colorScheme.primary),
-            const SizedBox(width: 8),
-            const Text('Speed', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-            const Spacer(),
-            Chip(label: Text(mode)),
-          ],
-        ),
-        const Spacer(),
-        Center(
-          child: FittedBox(
-            child: Text(
-              speedMph.toStringAsFixed(1),
-              style: const TextStyle(fontSize: 96, fontWeight: FontWeight.bold, height: 1),
-            ),
-          ),
-        ),
-        const SizedBox(height: 4),
-        const Center(child: Text('mph', style: TextStyle(fontSize: 18))),
-        const Spacer(),
-        Wrap(
-          spacing: 8,
-          children: List.generate(presets.length, (i) {
-            final v = presets[i];
-            final selected = i == selectedPresetIdx;
-            return ChoiceChip(
-              label: Text('$v mph'),
-              selected: selected,
-              onSelected: (_) => setState(() => selectedPresetIdx = i),
-            );
-          }),
-        )
-      ],
-    );
-  }
-
-  Widget _batteryTile() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Icon(Icons.battery_charging_full,
-                size: 24, color: Theme.of(context).colorScheme.primary),
-            const SizedBox(width: 8),
-            const Text('Battery', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-            const Spacer(),
-            Text('${(batteryPct * 100).round()}%'),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Expanded(
-          child: Center(
-            child: SizedBox(
-              width: 140,
-              height: 140,
-              child: Stack(
-                alignment: Alignment.center,
-                children: [
-                  CircularProgressIndicator(value: batteryPct, strokeWidth: 10),
-                  Text('${(batteryPct * 100).round()}%'),
-                ],
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 8),
-        Text('Estimated range: ${(batteryPct * 4).toStringAsFixed(1)} h',
-            style: const TextStyle(fontSize: 14)),
-      ],
-    );
-  }
-
-  Widget _linkTile() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Icon(Icons.settings_input_antenna,
-                size: 24, color: Theme.of(context).colorScheme.primary),
-            const SizedBox(width: 8),
-            const Text('Link Status', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-            const Spacer(),
-            Text('${(linkQuality * 100).round()}%'),
-          ],
-        ),
-        const SizedBox(height: 16),
-        LinearProgressIndicator(value: linkQuality),
-        const SizedBox(height: 8),
-        Text(linkQuality > 0.7
-            ? 'Good connection'
-            : (linkQuality > 0.4 ? 'Fair connection' : 'Weak connection')),
-        const SizedBox(height: 12),
-        Wrap(
-          spacing: 8,
-          children: [
-            ElevatedButton.icon(
-              onPressed: () =>
-                  setState(() => linkQuality = (linkQuality + 0.1).clamp(0.0, 1.0).toDouble()),
-              icon: const Icon(Icons.wifi_tethering),
-              label: const Text('Boost (mock)'),
-            ),
-            OutlinedButton.icon(
-              onPressed: () =>
-                  setState(() => linkQuality = (linkQuality - 0.1).clamp(0.0, 1.0).toDouble()),
-              icon: const Icon(Icons.wifi_off),
-              label: const Text('Drop (mock)'),
-            ),
-          ],
-        )
-      ],
-    );
-  }
-
-  Widget _rpmTile() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Icon(Icons.rotate_right, size: 24, color: Theme.of(context).colorScheme.primary),
-            const SizedBox(width: 8),
-            const Text('RPM', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-          ],
-        ),
-        const Spacer(),
-        Center(
-          child: FittedBox(
-            child: Text(
-              '$rpm',
-              style: const TextStyle(fontSize: 72, fontWeight: FontWeight.bold, height: 1),
-            ),
-          ),
-        ),
-        const SizedBox(height: 4),
-        const Center(child: Text('wheel avg')),
-        const Spacer(),
-        Row(
-          children: [
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: () => setState(() => rpm = max(0, rpm - 50)),
-                icon: const Icon(Icons.remove),
-                label: const Text('–50 (mock)'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: () => setState(() => rpm += 50),
-                icon: const Icon(Icons.add),
-                label: const Text('+50 (mock)'),
-              ),
-            ),
-          ],
-        )
-      ],
-    );
-  }
-
-  Widget _controlsTile() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Icon(Icons.tune, size: 24, color: Theme.of(context).colorScheme.primary),
-            const SizedBox(width: 8),
-            const Text('Controls', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: FilledButton.icon(
-                onPressed: eStop ? null : () => _nudgeSpeed(-0.5),
-                icon: const Icon(Icons.remove),
-                label: const Text('–0.5 mph'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: FilledButton.icon(
-                onPressed: eStop ? null : () => _nudgeSpeed(0.5),
-                icon: const Icon(Icons.add),
-                label: const Text('+0.5 mph'),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: _toggleMode,
-                icon: const Icon(Icons.swap_horiz),
-                label: Text('Mode: $mode'),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: () => setState(
-                    () => selectedPresetIdx = (selectedPresetIdx + 1) % presets.length),
-                icon: const Icon(Icons.speed),
-                label: Text('Next Preset (${presets[selectedPresetIdx]} mph)'),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        // E-STOP BUTTON lives here now
-        FilledButton.tonalIcon(
-          onPressed: _toggleEstop,
-          icon: const Icon(Icons.emergency),
-          label: Text(eStop ? 'Reset E-STOP' : 'Activate E-STOP'),
-          style: FilledButton.styleFrom(
-            backgroundColor: eStop ? Colors.red.shade100 : null,
-            foregroundColor: eStop ? Colors.red.shade900 : null,
-          ),
-        ),
-        const SizedBox(height: 12),
-        const Text('Tips:', style: TextStyle(fontWeight: FontWeight.w600)),
-        const SizedBox(height: 4),
-        const Text('• Flip camera to demo front/back.\n• E-STOP overlays a red warning screen.'),
-      ],
-    );
-  }
-
-  // ===== Demo Camera Tile (placeholder + 3D flip + scanlines) =====
-  Widget _cameraTile() {
-    return _DemoCameraCard(
-      front: _front,
-      onFlip: () => setState(() => _front = !_front),
-    );
-  }
-
-  void _nudgeSpeed(double delta) {
+  // ---- Actions (shared callbacks passed to children) ----
+  void toggleMode() => setState(() => mode = (mode == 'Field') ? 'Road' : 'Field');
+  void toggleEstop() => setState(() => eStop = !eStop);
+  void nudgeSpeed(double delta) {
     final double t =
         (presets[selectedPresetIdx] + delta).clamp(0.0, 20.0).toDouble();
-    // Find closest preset index
     int closestIdx = 0;
     double best = double.infinity;
     for (int i = 0; i < presets.length; i++) {
       final d = (presets[i] - t).abs();
-      if (d < best) {
-        best = d;
-        closestIdx = i;
-      }
+      if (d < best) { best = d; closestIdx = i; }
     }
     setState(() => selectedPresetIdx = closestIdx);
   }
 
-  void _toggleMode() {
-    setState(() => mode = (mode == 'Field') ? 'Road' : 'Field');
+  void nextPreset() => setState(() => selectedPresetIdx = (selectedPresetIdx + 1) % presets.length);
+  void flipCamera() => setState(() => frontCam = !frontCam);
+
+  void boostLink() => setState(() {
+    linkQuality = (linkQuality + 0.1).clamp(0.0, 1.0).toDouble();
+  });
+  void dropLink() => setState(() {
+    linkQuality = (linkQuality - 0.1).clamp(0.0, 1.0).toDouble();
+  });
+
+  // controller config
+  void setJsConnected(bool v) => setState(() => jsConnected = v);
+  void setInvertY(bool v) => setState(() => invertY = v);
+  void setDeadzone(double v) => setState(() => deadzone = v);
+
+  // ---- Helpers ----
+  void _showSnack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
+    );
   }
 
-  void _toggleEstop() {
-    setState(() {
-      eStop = !eStop;
-    });
+  Future<void> _confirmResetEstop() async {
+    if (!eStop) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Reset E-STOP?'),
+        content: const Text('Confirm the area is safe and the tractor is clear.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Reset')),
+        ],
+      ),
+    );
+    if (ok == true) {
+      setState(() => eStop = false);
+      _showSnack('E-STOP cleared');
+    }
   }
+
+// OLD:
+// KeyEventResult _onKey(FocusNode node, KeyEvent evt) { ... }
+
+// NEW:
+KeyEventResult _onRawKey(FocusNode node, RawKeyEvent evt) {
+  // Allow pressing "R" to open the reset dialog while E-STOP is active
+  if (eStop && evt is RawKeyDownEvent) {
+    // More robust than keyLabel:
+    if (evt.logicalKey == LogicalKeyboardKey.keyR) {
+      _confirmResetEstop();
+      return KeyEventResult.handled;
+    }
+  }
+  return KeyEventResult.ignored;
 }
 
-// --- Mode chip
-class ModeChip extends StatelessWidget {
-  final String mode;
-  final VoidCallback onTap;
-  const ModeChip({super.key, required this.mode, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(24),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(24),
-          color: Theme.of(context).colorScheme.secondaryContainer,
+    // OPTIONAL: set up an image (uncomment ONE and ensure pubspec for assets)
+    final ImageProvider teamImg = const AssetImage('assets/team.png');
+    // final ImageProvider teamImg = NetworkImage('https://picsum.photos/800/450');
+
+    // Map joystick LY to steering degrees for the left compass widget
+    final double steerRange = (mode == 'Road') ? 45.0 : 90.0;
+    final double frontSteerDeg = axisLY * steerRange;
+    final double? rearSteerDeg = (mode == 'Field') ? -(axisLY * 90.0) : null;
+
+    return Focus(
+      focusNode: _focusNode,
+      autofocus: true,
+      onKey: _onRawKey,
+      child: Scaffold(
+        // Top navigation/app bar
+        appBar: PreferredSize(
+          preferredSize: const Size.fromHeight(56),
+          child: NavigationBarApp(
+            linkPct: (linkQuality * 100).round(),
+            batteryPct: (batteryPct * 100).round(),
+            mode: mode,
+            onToggleMode: toggleMode,
+            jsConnected: jsConnected,
+
+            // OPEN CONFIG SHEET
+            onOpenController: _openControllerConfig,
+
+            // STATE SYNC — add these two lines:
+            onToggleControllerConnection: () => setState(() => jsConnected = !jsConnected),
+            onSetControllerConnected: (v) => setState(() => jsConnected = v),
+          ),
         ),
-        child: Row(
+
+        body: Stack(
           children: [
-            Icon(Icons.terrain,
-                size: 18,
-                color: Theme.of(context).colorScheme.onSecondaryContainer),
-            const SizedBox(width: 6),
-            Text(
-              mode,
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.onSecondaryContainer,
+            // Main content (blocked when eStop = true)
+            IgnorePointer(
+              ignoring: eStop,
+              child: LayoutBuilder(
+                builder: (context, c) {
+                  final isWide = c.maxWidth >= 900;
+
+                  // On very narrow screens we’ll stack; otherwise 25% / 75% split
+                  if (!isWide) {
+                    return ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        _card(LeftBody(
+                          speedMph: speedMph,
+                          linkQuality: linkQuality,
+                          selectedPreset: presets[selectedPresetIdx],
+                          tempC: tempC,
+                          // NEW steering props
+                          mode: mode,
+                          frontSteerDeg: frontSteerDeg,
+                          rearSteerDeg: rearSteerDeg,
+                          isSteering: false,
+                          teamImage: null,
+                          imageCaption: 'Team — Field test day',
+                        )),
+                        const SizedBox(height: 16),
+                        _card(RightBody(
+                          speedMph: speedMph,
+                          rpm: rpm,
+                          linkQuality: linkQuality,
+                          batteryPct: batteryPct,
+                          eStop: eStop,
+                          mode: mode,
+                          presets: presets,
+                          selectedPresetIdx: selectedPresetIdx,
+                          frontCam: frontCam,
+                          jsConnected: jsConnected,
+                          lastButton: lastButton,
+                          axisLX: axisLX,
+                          axisLY: axisLY,
+                          axisRX: axisRX,
+                          axisRY: axisRY,
+                          onFlipCamera: flipCamera,
+                          onToggleEstop: toggleEstop,
+                          onNudgeSpeed: nudgeSpeed,
+                          onNextPreset: nextPreset,
+                          onBoost: boostLink,
+                          onDrop: dropLink,
+                        )),
+                      ],
+                    );
+                  }
+
+                  // Wide: dashboard split (25% / 75%)
+                  return Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        // LEFT 25%
+                        Expanded(
+                          flex: 1, // 1 of 4 total
+                          child: _card(LeftBody(
+                            speedMph: speedMph,
+                            linkQuality: linkQuality,
+                            selectedPreset: presets[selectedPresetIdx],
+                            tempC: tempC,
+                            // NEW steering props
+                            mode: mode,
+                            frontSteerDeg: frontSteerDeg,
+                            rearSteerDeg: rearSteerDeg,
+                            isSteering: false,
+                            teamImage: null, // replace with teamImg when ready
+                            imageCaption: 'Team — Field test day',
+                          )),
+                        ),
+                        const SizedBox(width: 16),
+                        // RIGHT 75%
+                        Expanded(
+                          flex: 3, // 3 of 4 total
+                          child: _card(RightBody(
+                            speedMph: speedMph,
+                            rpm: rpm,
+                            linkQuality: linkQuality,
+                            batteryPct: batteryPct,
+                            eStop: eStop,
+                            mode: mode,
+                            presets: presets,
+                            selectedPresetIdx: selectedPresetIdx,
+                            frontCam: frontCam,
+                            jsConnected: jsConnected,
+                            lastButton: lastButton,
+                            axisLX: axisLX,
+                            axisLY: axisLY,
+                            axisRX: axisRX,
+                            axisRY: axisRY,
+                            onFlipCamera: flipCamera,
+                            onToggleEstop: toggleEstop,
+                            onNudgeSpeed: nudgeSpeed,
+                            onNextPreset: nextPreset,
+                            onBoost: boostLink,
+                            onDrop: dropLink,
+                          )),
+                        ),
+                      ],
+                    ),
+                  );
+                },
               ),
             ),
+
+            // ====== FULL-SCREEN E-STOP OVERLAY ======
+            if (eStop) Positioned.fill(child: _EstopOverlay(onReset: _confirmResetEstop)),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _card(Widget child) => Card(
+        elevation: 2,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        child: Padding(padding: const EdgeInsets.all(16), child: child),
+      );
+
+  // Scrollable + resizable controller config sheet (prevents bottom overflow)
+  void _openControllerConfig() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (context) {
+        return DraggableScrollableSheet(
+          initialChildSize: 0.6,
+          minChildSize: 0.3,
+          maxChildSize: 0.95,
+          expand: false,
+          builder: (context, scrollController) {
+            return SingleChildScrollView(
+              controller: scrollController,
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+              child: StatefulBuilder(
+                builder: (context, setModal) {
+                  void toggleConnect() {
+                    setModal(() => jsConnected = !jsConnected);
+                    setState(() {}); // reflect in shell + bodies
+                  }
+
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(
+                        child: Container(
+                          height: 4,
+                          width: 44,
+                          margin: const EdgeInsets.only(bottom: 12),
+                          decoration: BoxDecoration(
+                            color: Theme.of(context).dividerColor,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
+                      Row(
+                        children: [
+                          const Icon(Icons.videogame_asset),
+                          const SizedBox(width: 8),
+                          const Text('Controller Settings',
+                              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+                          const Spacer(),
+                          FilledButton.tonalIcon(
+                            onPressed: toggleConnect,
+                            icon: Icon(jsConnected ? Icons.link_off : Icons.link),
+                            label: Text(jsConnected ? 'Disconnect' : 'Connect'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      Row(
+                        children: [
+                          const Text('Profile:', style: TextStyle(fontWeight: FontWeight.w600)),
+                          const SizedBox(width: 12),
+                          DropdownButton<String>(
+                            value: 'PS5 (DualSense)',
+                            items: const [
+                              DropdownMenuItem(value: 'PS5 (DualSense)', child: Text('PS5 (DualSense)')),
+                              DropdownMenuItem(value: 'Xbox', child: Text('Xbox')),
+                              DropdownMenuItem(value: 'Generic HID', child: Text('Generic HID')),
+                            ],
+                            onChanged: (_) {},
+                          ),
+                          const Spacer(),
+                          Row(
+                            children: [
+                              const Text('Invert Y'),
+                              Switch(
+                                value: invertY,
+                                onChanged: (v) {
+                                  setModal(() => invertY = v);
+                                  setState(() {});
+                                },
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                      Row(
+                        children: [
+                          const Text('Deadzone'),
+                          Expanded(
+                            child: Slider(
+                              value: deadzone,
+                              min: 0.0,
+                              max: 0.3,
+                              onChanged: (v) {
+                                setModal(() => deadzone = v);
+                                setState(() {});
+                              },
+                            ),
+                          ),
+                          Text(deadzone.toStringAsFixed(2)),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: const [
+                          Chip(label: Text('LX → Throttle (mph Δ)')),
+                          Chip(label: Text('LY → Steering')),
+                          Chip(label: Text('RX → Cam Pan')),
+                          Chip(label: Text('RY → Cam Tilt')),
+                          Chip(label: Text('X → E-STOP')),
+                          Chip(label: Text('O → Mode Toggle')),
+                          Chip(label: Text('R1 → Preset +')),
+                          Chip(label: Text('L1 → Preset −')),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: FilledButton.icon(
+                          onPressed: () => Navigator.pop(context),
+                          icon: const Icon(Icons.check),
+                          label: const Text('Done'),
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+/// Full-screen overlay shown when E-STOP is active.
+/// Contains its own Reset button that calls onReset().
+class _EstopOverlay extends StatelessWidget {
+  final VoidCallback onReset;
+  const _EstopOverlay({required this.onReset});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Material(
+      color: scheme.error.withOpacity(0.92),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.warning_amber_rounded, size: 80, color: Colors.white),
+              const SizedBox(height: 12),
+              const Text(
+                'E-STOP PRESSED',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 44,
+                  fontWeight: FontWeight.w900,
+                  color: Colors.white,
+                  height: 1.0,
+                ),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'All motion halted. Verify safe conditions before resetting.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 16,
+                  color: Colors.white70,
+                ),
+              ),
+              const SizedBox(height: 28),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: onReset,
+                    style: OutlinedButton.styleFrom(
+                      side: const BorderSide(color: Colors.white),
+                      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+                    ),
+                    icon: const Icon(Icons.restart_alt, color: Colors.white),
+                    label: const Text('Reset E-STOP', style: TextStyle(color: Colors.white, fontSize: 18)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'Tip: Press “R” or FOB Button 2 to reset.',
+                style: TextStyle(color: Colors.white70),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-// ===== Demo Camera Card (no real camera; animated flip + scanlines) =====
-class _DemoCameraCard extends StatefulWidget {
-  final bool front;
-  final VoidCallback onFlip;
-  const _DemoCameraCard({required this.front, required this.onFlip});
+/// Click-through controller status chip (top-center) with sticky name.
+/// Lives only in main.dart to avoid changing your other files.
+class _ControllerOverlay extends StatefulWidget {
+  const _ControllerOverlay();
 
   @override
-  State<_DemoCameraCard> createState() => _DemoCameraCardState();
+  State<_ControllerOverlay> createState() => _ControllerOverlayState();
 }
 
-class _DemoCameraCardState extends State<_DemoCameraCard>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _ctrl;
-  late Animation<double> _flip;
+class _ControllerOverlayState extends State<_ControllerOverlay> {
+  String? _lastName;
+  DateTime _lastActivity = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // how long we wait before showing "Waiting..."
+  static const Duration _idleBeforeWaiting = Duration(seconds: 5);
 
   @override
   void initState() {
     super.initState();
-    _ctrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 400),
-    );
-    _flip = Tween<double>(begin: 0, end: 1).animate(
-      CurvedAnimation(parent: _ctrl, curve: Curves.easeInOutCubic),
-    );
-  }
-
-  @override
-  void didUpdateWidget(covariant _DemoCameraCard oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    // Trigger flip when front/back changes
-    if (oldWidget.front != widget.front) {
-      _ctrl.forward(from: 0);
-    }
-  }
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
+    // Seed with any current values
+    _lastName = GamepadService.instance.connectedName.value;
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
 
-    return LayoutBuilder(builder: (context, c) {
-      return Stack(
-        children: [
-          // 3D flip content
-          AnimatedBuilder(
-            animation: _flip,
-            builder: (context, _) {
-              // 0..0.5 = first face, 0.5..1 = second face
-              final showingFront = _flip.value < 0.5 ? widget.front : !widget.front;
-              final t = _flip.value;
-              final angle = t * pi; // 0..π
-              final isSecondHalf = t > 0.5;
+    return IgnorePointer(
+      ignoring: true, // click-through so navbar stays clickable
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: Padding(
+          padding: const EdgeInsets.only(top: 8.0),
+          child: Material(
+            elevation: 6,
+            borderRadius: BorderRadius.circular(12),
+            color: scheme.surface.withOpacity(0.90),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.videogame_asset_outlined, size: 18),
+                  const SizedBox(width: 8),
+                  // Name / Waiting label with sticky behavior
+                  ValueListenableBuilder<String?>(
+                    valueListenable: GamepadService.instance.connectedName,
+                    builder: (context, name, _) {
+                      // Update last name if we have a new one
+                      if (name != null && name.isNotEmpty) {
+                        _lastName = name;
+                      }
+                      // If we saw a button recently, consider that "active".
+                      // We watch lastPressed to update _lastActivity.
+                      return ValueListenableBuilder<String?>(
+                        valueListenable: GamepadService.instance.lastPressed,
+                        builder: (context, btn, __) {
+                          if (btn != null) {
+                            _lastActivity = DateTime.now();
+                          }
+                          final idle = DateTime.now().difference(_lastActivity) > _idleBeforeWaiting;
+                          final showWaiting = (_lastName == null || _lastName!.isEmpty) && idle;
+                          final display = showWaiting ? 'Waiting for controller…' : (_lastName ?? 'Controller');
 
-              return Transform(
-                alignment: Alignment.center,
-                transform: Matrix4.identity()
-                  ..setEntry(3, 2, 0.0015) // perspective
-                  ..rotateY(angle),
-                child: _CameraFace(
-                  label: showingFront ? 'FRONT' : 'BACK',
-                  bg: showingFront
-                      ? scheme.surfaceContainerHigh
-                      : scheme.secondaryContainer,
-                  accent: showingFront ? scheme.primary : scheme.secondary,
-                ),
-              );
-            },
-          ),
-
-          // Scanlines shimmer overlay
-          const _ScanlinesOverlay(),
-
-          // Flip button (top-right)
-          Positioned(
-            right: 8,
-            top: 8,
-            child: FilledButton.tonalIcon(
-              style: FilledButton.styleFrom(
-                shape: const StadiumBorder(),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              ),
-              onPressed: widget.onFlip,
-              icon: const Icon(Icons.flip_camera_android),
-              label: Text(widget.front ? 'Flip to Back' : 'Flip to Front'),
-            ),
-          ),
-
-          // Small status chip (bottom-left)
-          Positioned(
-            left: 8,
-            bottom: 8,
-            child: Chip(
-              avatar: const Icon(Icons.videocam, size: 16),
-              label: Text(widget.front ? 'Front camera (demo)' : 'Rear camera (demo)'),
-            ),
-          ),
-        ],
-      );
-    });
-  }
-}
-
-class _CameraFace extends StatelessWidget {
-  final String label;
-  final Color bg;
-  final Color accent;
-  const _CameraFace({required this.label, required this.bg, required this.accent});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      clipBehavior: Clip.antiAlias,
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: accent.withOpacity(0.25), width: 1.2),
-        boxShadow: [
-          BoxShadow(
-            color: accent.withOpacity(0.15),
-            blurRadius: 18,
-            spreadRadius: 2,
-          )
-        ],
-      ),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          // Subtle gradient (like a screen)
-          DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                stops: const [0.0, 0.6, 1.0],
-                colors: [
-                  accent.withOpacity(0.10),
-                  accent.withOpacity(0.03),
-                  accent.withOpacity(0.12),
+                          return Text(
+                            display,
+                            style: TextStyle(
+                              color: showWaiting ? scheme.onSurfaceVariant : scheme.onSurface,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          );
+                        },
+                      );
+                    },
+                  ),
+                  const SizedBox(width: 12),
+                  // Last button pressed
+                  ValueListenableBuilder<String?>(
+                    valueListenable: GamepadService.instance.lastPressed,
+                    builder: (context, btn, _) {
+                      final showing = btn != null;
+                      return AnimatedOpacity(
+                        duration: const Duration(milliseconds: 120),
+                        opacity: showing ? 1 : 0.25,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: scheme.outline),
+                          ),
+                          child: Text(
+                            showing ? btn! : 'Press a button',
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
                 ],
               ),
             ),
           ),
-          // Center text
-          Center(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.videocam, size: 42, color: accent.withOpacity(0.9)),
-                const SizedBox(height: 6),
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 28,
-                    letterSpacing: 2,
-                    fontWeight: FontWeight.bold,
-                    color: accent.withOpacity(0.95),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'Demo feed (transmitter later)',
-                  style: TextStyle(
-                    color: accent.withOpacity(0.7),
-                  ),
-                )
-              ],
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
 }
 
-class _ScanlinesOverlay extends StatefulWidget {
-  const _ScanlinesOverlay();
+/// Small status chip for the ZIGMO serial device, placed between
+/// the controller overlay and the right-side icons to avoid back button.
+class _ZigmoOverlay extends StatefulWidget {
+  const _ZigmoOverlay();
 
   @override
-  State<_ScanlinesOverlay> createState() => _ScanlinesOverlayState();
+  State<_ZigmoOverlay> createState() => _ZigmoOverlayState();
 }
 
-class _ScanlinesOverlayState extends State<_ScanlinesOverlay>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _a;
-
+class _ZigmoOverlayState extends State<_ZigmoOverlay> {
   @override
   void initState() {
     super.initState();
-    _a = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 3),
-    )..repeat();
+    ZigmoService.instance.isConnected.addListener(_onConn);
   }
 
   @override
   void dispose() {
-    _a.dispose();
+    ZigmoService.instance.isConnected.removeListener(_onConn);
     super.dispose();
+  }
+
+  void _onConn() {
+    if (mounted) setState(() {});
   }
 
   @override
   Widget build(BuildContext context) {
+    final connected = ZigmoService.instance.isConnected.value;
+    final port = ZigmoService.instance.portName ?? '—';
+    final scheme = Theme.of(context).colorScheme;
+
     return IgnorePointer(
-      child: AnimatedBuilder(
-        animation: _a,
-        builder: (context, _) {
-          return CustomPaint(
-            painter: _ScanlinesPainter(shift: _a.value),
-            size: Size.infinite,
-          );
-        },
+      ignoring: true, // never block taps
+      child: Align(
+        // Slightly right of top-center, below the controller chip
+        alignment: const Alignment(0.55, -0.96),
+        child: Material(
+          elevation: 6,
+          borderRadius: BorderRadius.circular(12),
+          color: scheme.surface.withOpacity(0.92),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  connected ? Icons.usb_rounded : Icons.usb_off_rounded,
+                  size: 18,
+                  color: connected ? scheme.primary : scheme.onSurfaceVariant,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  connected ? 'ZIGMO: $port' : 'ZIGMO: offline',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w600,
+                    color: connected ? scheme.onSurface : scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
-}
-
-class _ScanlinesPainter extends CustomPainter {
-  final double shift; // 0..1
-  _ScanlinesPainter({required this.shift});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = Colors.black.withOpacity(0.06)
-      ..strokeWidth = 1;
-
-    // Horizontal scanlines moving slowly
-    final spacing = 6.0;
-    final offset = shift * spacing * 10; // move
-    for (double y = -offset; y < size.height + spacing; y += spacing) {
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), paint);
-    }
-
-    // Soft vignette
-    final vignette = Paint()
-      ..shader = RadialGradient(
-        colors: [
-          Colors.transparent,
-          Colors.black.withOpacity(0.08),
-        ],
-        stops: const [0.7, 1.0],
-      ).createShader(Offset.zero & size);
-    canvas.drawRect(Offset.zero & size, vignette);
-  }
-
-  @override
-  bool shouldRepaint(covariant _ScanlinesPainter oldDelegate) =>
-      oldDelegate.shift != shift;
 }
