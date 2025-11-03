@@ -10,7 +10,8 @@ class GamepadService {
   /// Last pressed PS5-style label (null when idle).
   final ValueNotifier<String?> lastPressed = ValueNotifier<String?>(null);
 
-  /// Last known controller name. We keep it sticky (don’t clear on transient errors).
+  /// Last known controller name. UI derives "connected" from (name != null && not empty).
+  /// We keep it sticky while connected, and clear it when watchdog sees no pads.
   final ValueNotifier<String?> connectedName = ValueNotifier<String?>(null);
 
   /// Last time we saw any event (can be used by UI if needed).
@@ -18,6 +19,8 @@ class GamepadService {
       ValueNotifier<DateTime>(DateTime.fromMillisecondsSinceEpoch(0));
 
   StreamSubscription<GamepadEvent>? _sub;
+  Timer? _watchdog; // polls device list to keep connectedName accurate
+
   bool _started = false;
   bool _starting = false;
   Duration _backoff = const Duration(milliseconds: 400);
@@ -36,6 +39,7 @@ class GamepadService {
     if (_started || _starting) return;
     _starting = true;
     await _listenSafely();
+    _startWatchdog();
     _starting = false;
     _started = true;
   }
@@ -47,7 +51,7 @@ class GamepadService {
         (event) {
           lastEventAt.value = DateTime.now();
 
-          // Sticky name: set it once, don’t keep flipping back to null on glitches
+          // Sticky name when first event arrives.
           if (connectedName.value == null || connectedName.value!.isEmpty) {
             Gamepads.list().then((pads) {
               if (pads.isNotEmpty && pads.first.name.isNotEmpty) {
@@ -62,42 +66,34 @@ class GamepadService {
 
           // Normalize the incoming key/type/value
           final rawKey = (event.key ?? '').trim();
-          final key = _normalizeKey(rawKey);
+          final key = _normalizeKey(rawKey); // <- our robust normalizer
           final typeStr = event.type.toString().toLowerCase();
           final v = (event.value ?? 0.0).clamp(0.0, 1.0);
 
           final isButtonLike = typeStr.contains('button') || typeStr.contains('key');
           final isTriggerLike = _looksLikeTrigger(key); // treat triggers like buttons with hysteresis
 
-          // If it's not a button or trigger, ignore (axes/right stick noise etc.)
+          // Ignore axes/noise for "press" UI feedback
           if (!isButtonLike && !isTriggerLike) return;
 
           // Edge detection with hysteresis:
           final wasDown = _isDown[key] ?? false;
-          final lastV = _lastVal[key] ?? 0.0;
 
           bool nowDown;
           if (isTriggerLike) {
-            // analog -> pressed when crossing pressThreshold upwards
             if (!wasDown) {
               nowDown = v >= _pressThreshold;
             } else {
-              // remain down until value drops below release threshold
               nowDown = v >= _releaseThreshold;
             }
           } else {
-            // buttons are usually digital; treat >0.5 as pressed
-            if (!wasDown) {
-              nowDown = v > 0.5;
-            } else {
-              nowDown = v > 0.5;
-            }
+            nowDown = v > 0.5;
           }
 
           _lastVal[key] = v;
           _isDown[key] = nowDown;
 
-          // Only emit on the rising edge (transition false -> true)
+          // Rising edge -> emit
           if (!wasDown && nowDown) {
             final now = DateTime.now();
             if (now.difference(_lastUiEmit) >= _minUiInterval) {
@@ -122,8 +118,35 @@ class GamepadService {
     }
   }
 
+  void _startWatchdog() {
+    _watchdog?.cancel();
+    _watchdog = Timer.periodic(const Duration(seconds: 2), (_) async {
+      try {
+        final pads = await Gamepads.list();
+        if (pads.isNotEmpty) {
+          final name = pads.first.name;
+          if (name.isNotEmpty) {
+            if (connectedName.value != name) {
+              connectedName.value = name; // connected
+            }
+          } else {
+            if (connectedName.value == null || connectedName.value!.isEmpty) {
+              connectedName.value = 'Controller ${pads.first.id}';
+            }
+          }
+        } else {
+          if (connectedName.value != null) {
+            connectedName.value = null; // disconnected
+          }
+        }
+      } catch (_) {
+        // keep current state; event stream/backoff will try to recover
+      }
+    });
+  }
+
   void _emitPress(String key) {
-    final label = _mapToPs5(key);
+    final label = _mapToPs5(key); // <- PS-style label (e.g., "△ (Triangle)")
     lastPressed.value = label;
 
     // brief flash
@@ -134,118 +157,112 @@ class GamepadService {
     });
   }
 
-  // Map plugin-reported keys to a stable canonical key for dedupe/hysteresis
+  // ------------------ NORMALIZATION ------------------
+  //
+  // Many drivers report face buttons as generic numbers or odd names:
+  // - "Button 0/1/2/3", "BUTTON_0/1/2/3"
+  // - "BUTTON_SOUTH/EAST/WEST/NORTH" (standard gamepad layout)
+  // - Xbox style: A/B/X/Y
+  // We map all of these to canonical PS-style keys:
+  //   X, CIRCLE, SQUARE, TRIANGLE, L1, R1, L2, R2, etc.
+  //
   String _normalizeKey(String raw) {
-    final s = raw.toUpperCase();
-    switch (s) {
-      // Face buttons / cardinal
-      case 'A':
-      case 'CROSS':
-      case 'BUTTON_SOUTH':
-        return 'X';
-      case 'B':
-      case 'CIRCLE':
-      case 'BUTTON_EAST':
-        return 'CIRCLE';
-      case 'X':
-      case 'SQUARE':
-      case 'BUTTON_WEST':
-        return 'SQUARE';
-      case 'Y':
-      case 'TRIANGLE':
-      case 'BUTTON_NORTH':
-        return 'TRIANGLE';
+    var s = raw.toUpperCase().replaceAll(' ', '').replaceAll('-', '_');
 
-      // Shoulders
-      case 'LB':
-      case 'L1':
-      case 'LEFT_SHOULDER':
-        return 'L1';
-      case 'RB':
-      case 'R1':
-      case 'RIGHT_SHOULDER':
-        return 'R1';
+    // Common aliases to unify
+    if (s == 'BUTTONSOUTH' || s == 'BUTTON_SOUTH') s = 'X';
+    if (s == 'BUTTONEAST'  || s == 'BUTTON_EAST')  s = 'CIRCLE';
+    if (s == 'BUTTONWEST'  || s == 'BUTTON_WEST')  s = 'SQUARE';
+    if (s == 'BUTTONNORTH' || s == 'BUTTON_NORTH') s = 'TRIANGLE';
 
-      // Triggers (analog -> treated with hysteresis)
-      case 'LT':
-      case 'L2':
-      case 'LEFT_TRIGGER':
-      case 'Z':   // some drivers report LT on Z axis
-        return 'L2';
-      case 'RT':
-      case 'R2':
-      case 'RIGHT_TRIGGER':
-      case 'RZ':  // some drivers report RT on RZ axis
-        return 'R2';
+    // Xbox letters -> PS canonical
+    if (s == 'A') s = 'X';
+    if (s == 'B') s = 'CIRCLE';
+    if (s == 'X') s = 'SQUARE';
+    if (s == 'Y') s = 'TRIANGLE';
 
-      // Sticks pressed
-      case 'LS':
-      case 'L3':
-      case 'LEFT_THUMB':
-        return 'L3';
-      case 'RS':
-      case 'R3':
-      case 'RIGHT_THUMB':
-        return 'R3';
-
-      // D-Pad
-      case 'DPAD_UP':
-        return 'DPAD_UP';
-      case 'DPAD_DOWN':
-        return 'DPAD_DOWN';
-      case 'DPAD_LEFT':
-        return 'DPAD_LEFT';
-      case 'DPAD_RIGHT':
-        return 'DPAD_RIGHT';
-
-      // System / meta
-      case 'BACK':
-      case 'SHARE':
-      case 'SELECT':
-        return 'SHARE';
-      case 'START':
-      case 'OPTIONS':
-        return 'OPTIONS';
-      case 'GUIDE':
-      case 'PS':
-      case 'HOME':
-        return 'PS';
-
-      default:
-        return s.isEmpty ? 'BUTTON' : s;
+    // Some drivers report "BUTTON0/1/2/3" or "BUTTON_0/1/2/3" or "BUTTON 0"
+    // We'll map **0=X, 1=CIRCLE, 2=SQUARE, 3=TRIANGLE** (most common order).
+    // If your driver differs, just swap these lines.
+    if (s.startsWith('BUTTON')) {
+      final digits = RegExp(r'(\d+)').allMatches(s).map((m) => m.group(1)).toList();
+      if (digits.isNotEmpty) {
+        switch (digits.first) {
+          case '0': return 'SQUARE';
+          case '1': return 'X';
+          case '2': return 'CIRCLE';
+          case '3': return 'TRIANGLE';
+        }
+      }
     }
+
+    // Shoulders
+    if (s == 'LB' || s == 'L1' || s == 'LEFT_SHOULDER' || s == 'LEFTSHOULDER') return 'L1';
+    if (s == 'RB' || s == 'R1' || s == 'RIGHT_SHOULDER' || s == 'RIGHTSHOULDER') return 'R1';
+
+    // Triggers (analog; we treat as buttons with hysteresis)
+    if (s == 'LT' || s == 'L2' || s == 'LEFT_TRIGGER'  || s == 'LEFTTRIGGER'  || s == 'Z')  return 'L2';
+    if (s == 'RT' || s == 'R2' || s == 'RIGHT_TRIGGER' || s == 'RIGHTTRIGGER' || s == 'RZ') return 'R2';
+
+    // Sticks pressed
+    if (s == 'LS' || s == 'L3' || s == 'LEFT_THUMB'  || s == 'LEFTTHUMB')  return 'L3';
+    if (s == 'RS' || s == 'R3' || s == 'RIGHT_THUMB' || s == 'RIGHTTHUMB') return 'R3';
+
+    // D-Pad
+    if (s == 'DPAD_UP'   || s == 'DPADUP')    return 'DPAD_UP';
+    if (s == 'DPAD_DOWN' || s == 'DPADDOWN')  return 'DPAD_DOWN';
+    if (s == 'DPAD_LEFT' || s == 'DPADLEFT')  return 'DPAD_LEFT';
+    if (s == 'DPAD_RIGHT'|| s == 'DPADRIGHT') return 'DPAD_RIGHT';
+
+    // System / meta
+    if (s == 'BACK' || s == 'SHARE' || s == 'SELECT') return 'SHARE';
+    if (s == 'START' || s == 'OPTIONS') return 'OPTIONS';
+    if (s == 'GUIDE' || s == 'PS' || s == 'HOME') return 'PS';
+
+    // Already canonical?
+    const canonical = {
+      'X','CIRCLE','SQUARE','TRIANGLE','L1','R1','L2','R2','L3','R3',
+      'DPAD_UP','DPAD_DOWN','DPAD_LEFT','DPAD_RIGHT','SHARE','OPTIONS','PS'
+    };
+    if (canonical.contains(s)) return s;
+
+    // Fallback to the raw (uppercased) string
+    return s.isEmpty ? 'BUTTON' : s;
   }
 
   bool _looksLikeTrigger(String normKey) {
     return normKey == 'L2' || normKey == 'R2';
   }
 
+  // Convert canonical key to nice PS-style label shown in UI
   String _mapToPs5(String normKey) {
     switch (normKey) {
-      case 'X': return 'X (Cross)';
-      case 'CIRCLE': return '○ (Circle)';
-      case 'SQUARE': return '□ (Square)';
-      case 'TRIANGLE': return '△ (Triangle)';
-      case 'L1': return 'L1';
-      case 'R1': return 'R1';
-      case 'L2': return 'L2';
-      case 'R2': return 'R2';
-      case 'L3': return 'L3';
-      case 'R3': return 'R3';
-      case 'DPAD_UP': return 'D-Pad Up';
+      case 'X':         return '× (Cross)';
+      case 'CIRCLE':    return '○ (Circle)';
+      case 'SQUARE':    return '□ (Square)';
+      case 'TRIANGLE':  return '△ (Triangle)';
+      case 'L1':        return 'L1';
+      case 'R1':        return 'R1';
+      case 'L2':        return 'L2';
+      case 'R2':        return 'R2';
+      case 'L3':        return 'L3';
+      case 'R3':        return 'R3';
+      case 'DPAD_UP':   return 'D-Pad Up';
       case 'DPAD_DOWN': return 'D-Pad Down';
       case 'DPAD_LEFT': return 'D-Pad Left';
-      case 'DPAD_RIGHT': return 'D-Pad Right';
-      case 'SHARE': return 'Share';
-      case 'OPTIONS': return 'Options';
-      case 'PS': return 'PS';
-      default: return normKey;
+      case 'DPAD_RIGHT':return 'D-Pad Right';
+      case 'SHARE':     return 'Share';
+      case 'OPTIONS':   return 'Options';
+      case 'PS':        return 'PS';
+      default:          return normKey;
     }
   }
 
   Future<void> dispose() async {
     await _sub?.cancel();
     _sub = null;
+    _watchdog?.cancel();
+    _watchdog = null;
     _started = false;
     _starting = false;
     _isDown.clear();

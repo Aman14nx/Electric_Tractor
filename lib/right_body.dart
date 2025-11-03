@@ -11,7 +11,10 @@ class RightBody extends StatelessWidget {
   final double batteryPct;    // 0..1
   final bool eStop;
   final String mode;
-  final List<int> presets;
+
+  // NOTE: now doubles to allow 0.5 steps
+  final List<double> presets;
+
   final int selectedPresetIdx;
   final bool frontCam;
 
@@ -28,7 +31,7 @@ class RightBody extends StatelessWidget {
   final VoidCallback onBoost;
   final VoidCallback onDrop;
 
-  // NEW: optional upward setter to sync app-level connection state
+  // optional upward setter to sync app-level connection state
   final ValueChanged<bool>? onSetControllerConnected;
 
   const RightBody({
@@ -39,7 +42,7 @@ class RightBody extends StatelessWidget {
     required this.batteryPct,
     required this.eStop,
     required this.mode,
-    required this.presets,
+    required this.presets,               // <-- List<double>
     required this.selectedPresetIdx,
     required this.frontCam,
     required this.jsConnected,
@@ -54,7 +57,7 @@ class RightBody extends StatelessWidget {
     required this.onNextPreset,
     required this.onBoost,
     required this.onDrop,
-    this.onSetControllerConnected, // optional
+    this.onSetControllerConnected,
   });
 
   @override
@@ -69,7 +72,7 @@ class RightBody extends StatelessWidget {
             children: [
               // Camera
               SizedBox(
-                height: max(280, c.maxHeight * 0.45), // a bit larger by default
+                height: max(280, c.maxHeight * 0.45),
                 child: Padding(
                   padding: const EdgeInsets.all(6.0),
                   child: _CameraTileLarge(
@@ -120,7 +123,7 @@ class RightBody extends StatelessWidget {
           children: [
             // Big camera
             Expanded(
-              flex: 12, // slightly more room than before
+              flex: 12,
               child: Padding(
                 padding: const EdgeInsets.all(6.0),
                 child: _CameraTileLarge(
@@ -175,7 +178,10 @@ class _ControlsTile extends StatelessWidget {
   final double linkQuality; // 0..1
   final double batteryPct;  // 0..1
   final bool eStop;
-  final List<int> presets;
+
+  // NOTE: now doubles
+  final List<double> presets;
+
   final int selectedPresetIdx;
   final VoidCallback onToggleEstop;
   final void Function(double delta) onNudgeSpeed;
@@ -197,9 +203,13 @@ class _ControlsTile extends StatelessWidget {
     required this.onDrop,
   });
 
+  String _fmt(double v) => (v % 1 == 0) ? v.toStringAsFixed(0) : v.toStringAsFixed(1);
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final double currentTarget = presets[selectedPresetIdx];
+    final double step = currentTarget < 3.0 ? 0.5 : 1.0; // label matches your stepping rule
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -229,17 +239,17 @@ class _ControlsTile extends StatelessWidget {
           children: [
             Expanded(
               child: FilledButton.icon(
-                onPressed: eStop ? null : () => onNudgeSpeed(-0.5),
+                onPressed: eStop ? null : () => onNudgeSpeed(-step),
                 icon: const Icon(Icons.remove),
-                label: const Text('–0.5 mph'),
+                label: Text('–${_fmt(step)} mph'),
               ),
             ),
             const SizedBox(width: 8),
             Expanded(
               child: FilledButton.icon(
-                onPressed: eStop ? null : () => onNudgeSpeed(0.5),
+                onPressed: eStop ? null : () => onNudgeSpeed(step),
                 icon: const Icon(Icons.add),
-                label: const Text('+0.5 mph'),
+                label: Text('+${_fmt(step)} mph'),
               ),
             ),
           ],
@@ -259,7 +269,7 @@ class _ControlsTile extends StatelessWidget {
               child: OutlinedButton.icon(
                 onPressed: onNextPreset,
                 icon: const Icon(Icons.speed),
-                label: Text('Next Preset (${presets[selectedPresetIdx]} mph)'),
+                label: Text('Next Preset (${_fmt(presets[selectedPresetIdx])} mph)'),
               ),
             ),
           ],
@@ -307,7 +317,7 @@ class _QuickControllerStatus extends StatefulWidget {
   final String lastButton;
   final double axisLX, axisLY, axisRX, axisRY;
 
-  // NEW: optional upward setter to sync main.dart
+  // optional upward setter to sync main.dart
   final ValueChanged<bool>? onSetConnected;
 
   const _QuickControllerStatus({
@@ -382,20 +392,27 @@ class _QuickControllerStatusState extends State<_QuickControllerStatus> {
         Text('Last button: ${widget.lastButton}'),
         const SizedBox(height: 8),
 
-        if (_mapping.isNotEmpty) ...[
-          const SizedBox(height: 4),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: _mapping.entries.map((e) {
-              return Chip(
-                label: Text('${e.key} → ${e.value}'),
-                visualDensity: VisualDensity.compact,
-              );
-            }).toList(),
-          ),
-          const SizedBox(height: 4),
-        ],
+if (_mapping.isNotEmpty) ...[
+  const SizedBox(height: 4),
+  // Make the chips scrollable so they never overflow
+  ConstrainedBox(
+    constraints: const BoxConstraints(maxHeight: 140), // tweak height if you want
+    child: SingleChildScrollView(
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: _mapping.entries.map((e) {
+          return Chip(
+            label: Text('${e.key} → ${e.value}'),
+            visualDensity: VisualDensity.compact,
+          );
+        }).toList(),
+      ),
+    ),
+  ),
+  const SizedBox(height: 4),
+],
+
 
         Align(
           alignment: Alignment.centerRight,
@@ -443,14 +460,15 @@ class _QuickControllerStatusState extends State<_QuickControllerStatus> {
                 _mapping = mapping;
               });
 
-              // PROPAGATE upward if provided (keeps nav dot & HomeShell in sync)
+              // propagate upward if provided (keeps nav dot & HomeShell in sync)
               widget.onSetConnected?.call(connected);
 
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
                   content: Text(
                     connected
-                        ? 'Controller connected. ${mapping.length} bindings set.'
+                       ? 'Controller settings saved.'
+
                         : 'Controller disconnected.',
                   ),
                   duration: const Duration(seconds: 2),

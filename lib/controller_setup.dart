@@ -1,5 +1,6 @@
 // lib/controller_setup.dart
 import 'package:flutter/material.dart';
+import 'controller_store.dart';
 
 /// Controller mapping sheet (PS5-focused).
 /// Includes: L1/R1/L2/R2, D-Pad (↑ ↓ ← →), □ △ ✕ ◯
@@ -39,7 +40,6 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
   ];
 
   // === PS5 button set (exactly what you requested) ===
-  // Note: using glyphs for clarity
   final List<String> _ps5Buttons = const [
     'L1',
     'R1',
@@ -58,6 +58,9 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
   // action -> button
   late Map<String, String?> _mapping;
 
+  bool _saving = false;
+  bool _loadedFromStore = false;
+
   // Defaults (a sensible layout to start with)
   Map<String, String?> get _defaultMap => {
         'E-STOP': '✕ Cross',
@@ -71,7 +74,7 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
         'Camera Angle +': 'D-Pad ↑',
         'Camera Angle −': 'D-Pad ↓',
         'Flip Camera': 'D-Pad →',
-        'Servo ↑': 'D-Pad ↑', // you can reassign freely
+        'Servo ↑': 'D-Pad ↑',
         'Servo ↓': 'D-Pad ↓',
         'Servo ←': 'D-Pad ←',
         'Servo →': 'D-Pad →',
@@ -81,7 +84,27 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
   void initState() {
     super.initState();
     _mapping = {for (final a in _actions) a: null};
-    _applyDefaults();
+
+    // Try to preload from ControllerStore if available; fallback to defaults.
+    _preloadFromStoreOrDefaults();
+  }
+
+  void _preloadFromStoreOrDefaults() {
+    // ControllerStore.instance.init() should have been called in main.dart already.
+    // We try to read mapping immediately (Hive box already opened in main).
+    final saved = ControllerStore.instance.mapping; // Map<String,String>
+    if (saved.isNotEmpty) {
+      setState(() {
+        for (final a in _actions) {
+          _mapping[a] = saved[a]; // may be null
+        }
+        _enforceUniqueness();
+        _loadedFromStore = true;
+      });
+    } else {
+      _applyDefaults();
+      _loadedFromStore = true;
+    }
   }
 
   void _applyDefaults() {
@@ -89,17 +112,7 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
       for (final a in _actions) {
         _mapping[a] = _defaultMap[a];
       }
-      // Enforce uniqueness across defaults (right side wins)
-      final used = <String>{};
-      for (final a in _actions) {
-        final b = _mapping[a];
-        if (b == null) continue;
-        if (used.contains(b)) {
-          _mapping[a] = null; // drop conflicting default
-        } else {
-          used.add(b);
-        }
-      }
+      _enforceUniqueness();
     });
   }
 
@@ -109,6 +122,19 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
         _mapping[a] = null;
       }
     });
+  }
+
+  void _enforceUniqueness() {
+    final seen = <String>{};
+    for (final a in _actions) {
+      final b = _mapping[a];
+      if (b == null) continue;
+      if (seen.contains(b)) {
+        _mapping[a] = null; // drop duplicates; first winner keeps it
+      } else {
+        seen.add(b);
+      }
+    }
   }
 
   Future<void> _assign(String action) async {
@@ -136,6 +162,42 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
     });
   }
 
+  Map<String, String> _cleanedMapping() {
+    final out = <String, String>{};
+    for (final a in _actions) {
+      final b = _mapping[a];
+      if (a.trim().isNotEmpty && (b != null) && b.trim().isNotEmpty) {
+        out[a.trim()] = b.trim();
+      }
+    }
+    return out;
+  }
+
+  Future<void> _onDone() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      final cleaned = _cleanedMapping();
+
+      // Persist atomically to Hive via ControllerStore.
+      await ControllerStore.instance.setMapping(cleaned);
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Saved ${cleaned.length} binding(s).')),
+      );
+
+      // Preserve your previous behavior: also return the mapping to caller.
+      Navigator.pop(context, _mapping);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Save failed: $e')),
+      );
+      setState(() => _saving = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -156,7 +218,8 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
                 // grabber
                 Center(
                   child: Container(
-                    height: 4, width: 44,
+                    height: 4,
+                    width: 44,
                     decoration: BoxDecoration(
                       color: Theme.of(context).dividerColor,
                       borderRadius: BorderRadius.circular(2),
@@ -170,8 +233,10 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
                   children: [
                     const Icon(Icons.videogame_asset),
                     const SizedBox(width: 8),
-                    const Text('Controller Setup (PS5)',
-                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+                    const Text(
+                      'Controller Setup (PS5)',
+                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                    ),
                     const Spacer(),
                     OutlinedButton.icon(
                       onPressed: _clearAll,
@@ -192,23 +257,25 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
 
                 // mappings
                 Expanded(
-                  child: ListView.separated(
-                    controller: scrollController,
-                    itemCount: _actions.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 8),
-                    itemBuilder: (context, i) {
-                      final action = _actions[i];
-                      final button = _mapping[action];
-                      return _MappingRow(
-                        action: action,
-                        button: button,
-                        onAssign: () => _assign(action),
-                        onUnassign: button == null
-                            ? null
-                            : () => setState(() => _mapping[action] = null),
-                      );
-                    },
-                  ),
+                  child: !_loadedFromStore
+                      ? const Center(child: CircularProgressIndicator())
+                      : ListView.separated(
+                          controller: scrollController,
+                          itemCount: _actions.length,
+                          separatorBuilder: (_, __) => const SizedBox(height: 8),
+                          itemBuilder: (context, i) {
+                            final action = _actions[i];
+                            final button = _mapping[action];
+                            return _MappingRow(
+                              action: action,
+                              button: button,
+                              onAssign: () => _assign(action),
+                              onUnassign: button == null
+                                  ? null
+                                  : () => setState(() => _mapping[action] = null),
+                            );
+                          },
+                        ),
                 ),
 
                 // close
@@ -216,9 +283,11 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
                 Align(
                   alignment: Alignment.centerRight,
                   child: FilledButton.icon(
-                    onPressed: () => Navigator.pop(context, _mapping),
-                    icon: const Icon(Icons.check),
-                    label: const Text('Done'),
+                    onPressed: _saving ? null : _onDone,
+                    icon: _saving
+                        ? const Icon(Icons.sync)
+                        : const Icon(Icons.check),
+                    label: Text(_saving ? 'Saving...' : 'Done'),
                   ),
                 )
               ],
@@ -258,7 +327,10 @@ class _MappingRow extends StatelessWidget {
       child: Row(
         children: [
           Expanded(
-            child: Text(action, style: const TextStyle(fontWeight: FontWeight.w600)),
+            child: Text(
+              action,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
           ),
           if (button != null) ...[
             Chip(
@@ -305,8 +377,10 @@ class _ButtonPicker extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Text('Select PS5 Button',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+            const Text(
+              'Select PS5 Button',
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+            ),
             const SizedBox(height: 6),
             const Divider(height: 1),
             Flexible(

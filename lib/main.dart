@@ -1,26 +1,33 @@
+// lib/main.dart
 import 'dart:async';
 import 'dart:math';
+import 'package:demo/controller_store.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-
-import 'package:flutter/services.dart';
-
+import 'package:hive_flutter/hive_flutter.dart';
 
 import 'navigation.dart';
 import 'left_body.dart';
 import 'right_body.dart';
+import 'controller_store.dart';
+
 
 import 'gamepad_indicator.dart'; // still imported if you use it elsewhere
 import 'gamepad_service.dart';
-import 'zigmo_service.dart'; // NEW: ZIGMO USB-serial listener
+import 'zigmo_service.dart'; // ZIGMO USB-serial listener
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
+  // Local storage (for controller settings)
+  await Hive.initFlutter();
+  await Hive.openBox('controller');
+  await ControllerStore.instance.init();
+
   // Start ZIGMO (non-blocking; returns false if not found)
   ZigmoService.instance.start(
-    preferredPortName: 'COM3',  // <-- set your port here
-    baud: 152000,               // <-- your required baud
+    preferredPortName: 'COM3', // <-- set your port here
+    baud: 152000,              // <-- your required baud
   );
 
   // Start the controller listener once before building the app.
@@ -49,7 +56,7 @@ class TractorApp extends StatelessWidget {
         children: [
           if (child != null) child,
           const _ControllerOverlay(), // top-center, click-through, sticky name
-          const _ZigmoOverlay(),     // top-right ZIGMO status chip
+          const _ZigmoOverlay(),      // top-right ZIGMO status chip
           // If you prefer your external indicator, replace lines above with:
           // GamepadIndicator(),
         ],
@@ -76,8 +83,12 @@ class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMix
   double linkQuality = 0.82; // 82%
   bool eStop = false;
   String mode = 'Field'; // Field | Road
-  final List<int> presets = [2, 5, 8, 12, 15];
-  int selectedPresetIdx = 1;
+
+  // Max 8 mph. 0.5 steps up to 3 mph, then 1 mph steps.
+  final List<double> presets = <double>[
+    0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+  ];
+  int selectedPresetIdx = 2; // start at 1.0 mph (index 2)
 
   // Temperature (°C) for left panel
   double tempC = 24.3;
@@ -110,6 +121,11 @@ class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMix
   void initState() {
     super.initState();
 
+    // ---- Load persisted controller settings (with defaults) ----
+    invertY     = ControllerStore.instance.invertY;
+    deadzone    = ControllerStore.instance.deadzone;
+    jsConnected = ControllerStore.instance.connected;
+
     // Mirror last pressed button from the service
     _pressedListener = () {
       final pressed = GamepadService.instance.lastPressed.value;
@@ -120,13 +136,17 @@ class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMix
     GamepadService.instance.lastPressed.addListener(_pressedListener);
 
     // Mark connected if the service has a name
-    _connectedListener = () {
-      final name = GamepadService.instance.connectedName.value;
-      final connected = name != null && name.isNotEmpty;
-      if (connected != jsConnected) {
-        setState(() => jsConnected = connected);
-      }
-    };
+_connectedListener = () {
+  final name = GamepadService.instance.connectedName.value;
+  final connected = name != null && name.isNotEmpty;
+  if (connected != jsConnected) {
+    setState(() => jsConnected = connected);
+    // cannot await inside listener; do async update
+    ControllerStore.instance.setConnected(jsConnected);
+  }
+};
+
+
     GamepadService.instance.connectedName.addListener(_connectedListener);
 
     // show toast when ZIGMO connects/disconnects
@@ -165,9 +185,9 @@ class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMix
       if (!mounted) return;
       setState(() {
         // speed follows selected preset unless E-STOP
-        final target = eStop ? 0.0 : presets[selectedPresetIdx].toDouble();
+        final target = eStop ? 0.0 : presets[selectedPresetIdx];
         speedMph += (target - speedMph) * 0.25 + (_rng.nextDouble() - 0.5) * 0.2;
-        speedMph = speedMph.clamp(0.0, 20.0).toDouble();
+        speedMph = speedMph.clamp(0.0, 8.0).toDouble();
 
         rpm = (speedMph * 220 + _rng.nextInt(30)).round();
         batteryPct = max(0, batteryPct - 0.0008);
@@ -188,7 +208,6 @@ class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMix
       });
     });
 
-    // ensure we can capture keyboard shortcuts
     // focus will be requested in build via Focus widget
   }
 
@@ -210,9 +229,16 @@ class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMix
   // ---- Actions (shared callbacks passed to children) ----
   void toggleMode() => setState(() => mode = (mode == 'Field') ? 'Road' : 'Field');
   void toggleEstop() => setState(() => eStop = !eStop);
+
+  // Nudge speed: below 3 mph -> 0.5 mph steps; at/above 3 -> 1 mph steps. Clamped to 0..8.
   void nudgeSpeed(double delta) {
-    final double t =
-        (presets[selectedPresetIdx] + delta).clamp(0.0, 20.0).toDouble();
+    final double current = presets[selectedPresetIdx];
+    final double step = (current < 3.0) ? 0.5 : 1.0;
+    final double dir = delta >= 0 ? 1.0 : -1.0;
+
+    final double t = (current + dir * step).clamp(0.0, 8.0);
+
+    // snap to the closest preset entry
     int closestIdx = 0;
     double best = double.infinity;
     for (int i = 0; i < presets.length; i++) {
@@ -233,9 +259,18 @@ class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMix
   });
 
   // controller config
-  void setJsConnected(bool v) => setState(() => jsConnected = v);
-  void setInvertY(bool v) => setState(() => invertY = v);
-  void setDeadzone(double v) => setState(() => deadzone = v);
+  void setJsConnected(bool v) {
+    setState(() => jsConnected = v);
+    ControllerStore.instance.setConnected(v);
+  }
+  void setInvertY(bool v) {
+    setState(() => invertY = v);
+    ControllerStore.instance.setInvertY(v);
+  }
+  void setDeadzone(double v) {
+    setState(() => deadzone = v);
+    ControllerStore.instance.setDeadzone(v);
+  }
 
   // ---- Helpers ----
   void _showSnack(String msg) {
@@ -264,29 +299,19 @@ class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMix
     }
   }
 
-// OLD:
-// KeyEventResult _onKey(FocusNode node, KeyEvent evt) { ... }
-
-// NEW:
-KeyEventResult _onRawKey(FocusNode node, RawKeyEvent evt) {
-  // Allow pressing "R" to open the reset dialog while E-STOP is active
-  if (eStop && evt is RawKeyDownEvent) {
-    // More robust than keyLabel:
-    if (evt.logicalKey == LogicalKeyboardKey.keyR) {
-      _confirmResetEstop();
-      return KeyEventResult.handled;
+  // Raw keyboard so "R" works during E-STOP overlay
+  KeyEventResult _onRawKey(FocusNode node, RawKeyEvent evt) {
+    if (eStop && evt is RawKeyDownEvent) {
+      if (evt.logicalKey == LogicalKeyboardKey.keyR) {
+        _confirmResetEstop();
+        return KeyEventResult.handled;
+      }
     }
+    return KeyEventResult.ignored;
   }
-  return KeyEventResult.ignored;
-}
-
 
   @override
   Widget build(BuildContext context) {
-    // OPTIONAL: set up an image (uncomment ONE and ensure pubspec for assets)
-    final ImageProvider teamImg = const AssetImage('assets/team.png');
-    // final ImageProvider teamImg = NetworkImage('https://picsum.photos/800/450');
-
     // Map joystick LY to steering degrees for the left compass widget
     final double steerRange = (mode == 'Road') ? 45.0 : 90.0;
     final double frontSteerDeg = axisLY * steerRange;
@@ -310,9 +335,15 @@ KeyEventResult _onRawKey(FocusNode node, RawKeyEvent evt) {
             // OPEN CONFIG SHEET
             onOpenController: _openControllerConfig,
 
-            // STATE SYNC — add these two lines:
-            onToggleControllerConnection: () => setState(() => jsConnected = !jsConnected),
-            onSetControllerConnected: (v) => setState(() => jsConnected = v),
+            // STATE SYNC — persist when toggled
+            onToggleControllerConnection: () {
+              setState(() => jsConnected = !jsConnected);
+              ControllerStore.instance.setConnected(jsConnected);
+            },
+            onSetControllerConnected: (v) {
+              setState(() => jsConnected = v);
+              ControllerStore.instance.setConnected(v);
+            },
           ),
         ),
 
@@ -333,7 +364,7 @@ KeyEventResult _onRawKey(FocusNode node, RawKeyEvent evt) {
                         _card(LeftBody(
                           speedMph: speedMph,
                           linkQuality: linkQuality,
-                          selectedPreset: presets[selectedPresetIdx],
+                          selectedPreset: presets[selectedPresetIdx].round(),
                           tempC: tempC,
                           // NEW steering props
                           mode: mode,
@@ -366,6 +397,9 @@ KeyEventResult _onRawKey(FocusNode node, RawKeyEvent evt) {
                           onNextPreset: nextPreset,
                           onBoost: boostLink,
                           onDrop: dropLink,
+
+                          // keep nav dot & HomeShell in sync if changed in RightBody
+                          onSetControllerConnected: setJsConnected,
                         )),
                       ],
                     );
@@ -383,14 +417,14 @@ KeyEventResult _onRawKey(FocusNode node, RawKeyEvent evt) {
                           child: _card(LeftBody(
                             speedMph: speedMph,
                             linkQuality: linkQuality,
-                            selectedPreset: presets[selectedPresetIdx],
+                            selectedPreset: presets[selectedPresetIdx].round(),
                             tempC: tempC,
                             // NEW steering props
                             mode: mode,
                             frontSteerDeg: frontSteerDeg,
                             rearSteerDeg: rearSteerDeg,
                             isSteering: false,
-                            teamImage: null, // replace with teamImg when ready
+                            teamImage: null, // replace with AssetImage when ready
                             imageCaption: 'Team — Field test day',
                           )),
                         ),
@@ -420,6 +454,9 @@ KeyEventResult _onRawKey(FocusNode node, RawKeyEvent evt) {
                             onNextPreset: nextPreset,
                             onBoost: boostLink,
                             onDrop: dropLink,
+
+                            // keep nav dot & HomeShell in sync if changed in RightBody
+                            onSetControllerConnected: setJsConnected,
                           )),
                         ),
                       ],
@@ -464,9 +501,10 @@ KeyEventResult _onRawKey(FocusNode node, RawKeyEvent evt) {
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
               child: StatefulBuilder(
                 builder: (context, setModal) {
-                  void toggleConnect() {
+                  Future<void> toggleConnect() async {
                     setModal(() => jsConnected = !jsConnected);
                     setState(() {}); // reflect in shell + bodies
+                    await ControllerStore.instance.setConnected(jsConnected); // persist
                   }
 
                   return Column(
@@ -507,9 +545,10 @@ KeyEventResult _onRawKey(FocusNode node, RawKeyEvent evt) {
                             items: const [
                               DropdownMenuItem(value: 'PS5 (DualSense)', child: Text('PS5 (DualSense)')),
                               DropdownMenuItem(value: 'Xbox', child: Text('Xbox')),
-                              DropdownMenuItem(value: 'Generic HID', child: Text('Generic HID')),
                             ],
-                            onChanged: (_) {},
+                            onChanged: (_) {
+                              // Optional: persist profile if you expose it in ControllerStore
+                            },
                           ),
                           const Spacer(),
                           Row(
@@ -517,9 +556,10 @@ KeyEventResult _onRawKey(FocusNode node, RawKeyEvent evt) {
                               const Text('Invert Y'),
                               Switch(
                                 value: invertY,
-                                onChanged: (v) {
+                                onChanged: (v) async {
                                   setModal(() => invertY = v);
                                   setState(() {});
+                                  await ControllerStore.instance.setInvertY(v); // persist
                                 },
                               ),
                             ],
@@ -534,9 +574,10 @@ KeyEventResult _onRawKey(FocusNode node, RawKeyEvent evt) {
                               value: deadzone,
                               min: 0.0,
                               max: 0.3,
-                              onChanged: (v) {
+                              onChanged: (v) async {
                                 setModal(() => deadzone = v);
                                 setState(() {});
+                                await ControllerStore.instance.setDeadzone(v); // persist
                               },
                             ),
                           ),
@@ -693,12 +734,9 @@ class _ControllerOverlayState extends State<_ControllerOverlay> {
                   ValueListenableBuilder<String?>(
                     valueListenable: GamepadService.instance.connectedName,
                     builder: (context, name, _) {
-                      // Update last name if we have a new one
                       if (name != null && name.isNotEmpty) {
                         _lastName = name;
                       }
-                      // If we saw a button recently, consider that "active".
-                      // We watch lastPressed to update _lastActivity.
                       return ValueListenableBuilder<String?>(
                         valueListenable: GamepadService.instance.lastPressed,
                         builder: (context, btn, __) {
@@ -713,8 +751,7 @@ class _ControllerOverlayState extends State<_ControllerOverlay> {
                             display,
                             style: TextStyle(
                               color: showWaiting ? scheme.onSurfaceVariant : scheme.onSurface,
-                              fontWeight: FontWeight.w600,
-                            ),
+                              fontWeight: FontWeight.w600),
                           );
                         },
                       );
