@@ -35,7 +35,7 @@ class NavigationBarApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return AppBar(
-      title: const Text('Smart Tractor'),
+      title: const Text('Electric Tractor'),
       actions: [
         // Link %
         Padding(

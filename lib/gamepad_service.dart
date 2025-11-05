@@ -7,17 +7,40 @@ class GamepadService {
   GamepadService._();
   static final GamepadService instance = GamepadService._();
 
-  /// Last pressed PS5-style label (null when idle).
+  // ===== UI-facing state =====
+
+  /// Last pressed label for UI (e.g., "△ (Triangle)"); null when idle.
   final ValueNotifier<String?> lastPressed = ValueNotifier<String?>(null);
 
   /// Last known controller name. UI derives "connected" from (name != null && not empty).
-  /// We keep it sticky while connected, and clear it when watchdog sees no pads.
   final ValueNotifier<String?> connectedName = ValueNotifier<String?>(null);
 
   /// Last time we saw any event (can be used by UI if needed).
   final ValueNotifier<DateTime> lastEventAt =
       ValueNotifier<DateTime>(DateTime.fromMillisecondsSinceEpoch(0));
 
+  /// Analog stick notifiers (normalized to [-1.0, +1.0]).
+  final ValueNotifier<double> leftX  = ValueNotifier<double>(0.0);
+  final ValueNotifier<double> leftY  = ValueNotifier<double>(0.0);
+  final ValueNotifier<double> rightX = ValueNotifier<double>(0.0);
+  final ValueNotifier<double> rightY = ValueNotifier<double>(0.0);
+
+  /// Optional trigger analogs (normalized to [0.0, 1.0]) if the OS reports them as axes.
+  final ValueNotifier<double> l2Analog = ValueNotifier<double>(0.0);
+  final ValueNotifier<double> r2Analog = ValueNotifier<double>(0.0);
+
+  // ===== Router-facing stream (canonical button presses) =====
+
+  /// Canonical button press stream (e.g., 'X', 'CIRCLE', 'R2', 'DPAD_UP').
+  final _pressCtrl = StreamController<String>.broadcast();
+
+  /// InputRouter listens to this to map raw presses → AppAction.
+  Stream<String> get canonicalPresses => _pressCtrl.stream;
+
+  /// Back-compat for earlier draft that expected `lastPressedStream`:
+  Stream<String?> get lastPressedStream => _pressCtrl.stream;
+
+  // ===== Internals =====
   StreamSubscription<GamepadEvent>? _sub;
   Timer? _watchdog; // polls device list to keep connectedName accurate
 
@@ -25,12 +48,12 @@ class GamepadService {
   bool _starting = false;
   Duration _backoff = const Duration(milliseconds: 400);
 
-  // ----- Debounce / Edge-detect state -----
-  final Map<String, bool> _isDown = {};        // per key pressed state
-  final Map<String, double> _lastVal = {};     // per key last analog value
+  // Debounce / Edge-detect state
+  final Map<String, bool> _isDown = {};    // per key pressed state
+  final Map<String, double> _lastVal = {}; // per key last analog value (0..1 for button-like)
   DateTime _lastUiEmit = DateTime.fromMillisecondsSinceEpoch(0);
 
-  // Hysteresis for analog/trigger inputs
+  // Hysteresis & rate limiting
   static const double _pressThreshold   = 0.58; // must exceed to count as pressed
   static const double _releaseThreshold = 0.40; // must go below to release
   static const Duration _minUiInterval  = Duration(milliseconds: 120); // rate limit
@@ -64,21 +87,50 @@ class GamepadService {
             });
           }
 
-          // Normalize the incoming key/type/value
-          final rawKey = (event.key ?? '').trim();
-          final key = _normalizeKey(rawKey); // <- our robust normalizer
+          final rawKey  = (event.key ?? '').trim();
           final typeStr = event.type.toString().toLowerCase();
-          final v = (event.value ?? 0.0).clamp(0.0, 1.0);
+          final vRaw    = (event.value ?? 0.0);
 
-          final isButtonLike = typeStr.contains('button') || typeStr.contains('key');
+          // --------- AXIS HANDLING (sticks + sometimes triggers) ---------
+          final isAxisLike = typeStr.contains('axis') || typeStr.contains('stick');
+          if (isAxisLike) {
+            final axisKey = _normalizeAxis(rawKey); // LEFT_X / LEFT_Y / RIGHT_X / RIGHT_Y / L2 / R2 (axes)
+            final double vAxis = vRaw.clamp(-1.0, 1.0);
+
+            switch (axisKey) {
+              case 'LEFT_X':  leftX.value  = vAxis; break;
+              case 'LEFT_Y':  leftY.value  = vAxis; break;
+              case 'RIGHT_X': rightX.value = vAxis; break;
+              case 'RIGHT_Y': rightY.value = vAxis; break;
+
+              // Some drivers report triggers as axes (Z/RZ or similar). Normalize to [0..1].
+              case 'L2':
+                final v01 = _toUnitInterval(vAxis);
+                l2Analog.value = v01;
+                _handleTriggerEdge('L2', v01);
+                break;
+              case 'R2':
+                final v01 = _toUnitInterval(vAxis);
+                r2Analog.value = v01;
+                _handleTriggerEdge('R2', v01);
+                break;
+            }
+            return; // axis handled; do not fall through to button logic
+          }
+
+          // --------- BUTTON / KEY / (trigger-as-button) HANDLING ---------
+          final key = _normalizeKey(rawKey); // canonical PS-style key for buttons
+          final isButtonLike  = typeStr.contains('button') || typeStr.contains('key');
           final isTriggerLike = _looksLikeTrigger(key); // treat triggers like buttons with hysteresis
 
-          // Ignore axes/noise for "press" UI feedback
-          if (!isButtonLike && !isTriggerLike) return;
+          if (!isButtonLike && !isTriggerLike) {
+            return;
+          }
+
+          final v = vRaw.clamp(0.0, 1.0);
 
           // Edge detection with hysteresis:
           final wasDown = _isDown[key] ?? false;
-
           bool nowDown;
           if (isTriggerLike) {
             if (!wasDown) {
@@ -98,7 +150,7 @@ class GamepadService {
             final now = DateTime.now();
             if (now.difference(_lastUiEmit) >= _minUiInterval) {
               _lastUiEmit = now;
-              _emitPress(key);
+              _emitPress(key); // canonical
             }
           }
         },
@@ -145,8 +197,12 @@ class GamepadService {
     });
   }
 
-  void _emitPress(String key) {
-    final label = _mapToPs5(key); // <- PS-style label (e.g., "△ (Triangle)")
+  void _emitPress(String canonicalKey) {
+    // 1) Emit canonical for the router
+    _pressCtrl.add(canonicalKey);
+
+    // 2) Update UI label for the HUD
+    final label = _mapToPs5(canonicalKey);
     lastPressed.value = label;
 
     // brief flash
@@ -158,14 +214,7 @@ class GamepadService {
   }
 
   // ------------------ NORMALIZATION ------------------
-  //
-  // Many drivers report face buttons as generic numbers or odd names:
-  // - "Button 0/1/2/3", "BUTTON_0/1/2/3"
-  // - "BUTTON_SOUTH/EAST/WEST/NORTH" (standard gamepad layout)
-  // - Xbox style: A/B/X/Y
-  // We map all of these to canonical PS-style keys:
-  //   X, CIRCLE, SQUARE, TRIANGLE, L1, R1, L2, R2, etc.
-  //
+
   String _normalizeKey(String raw) {
     var s = raw.toUpperCase().replaceAll(' ', '').replaceAll('-', '_');
 
@@ -182,8 +231,7 @@ class GamepadService {
     if (s == 'Y') s = 'TRIANGLE';
 
     // Some drivers report "BUTTON0/1/2/3" or "BUTTON_0/1/2/3" or "BUTTON 0"
-    // We'll map **0=X, 1=CIRCLE, 2=SQUARE, 3=TRIANGLE** (most common order).
-    // If your driver differs, just swap these lines.
+    // We'll map **0=SQUARE, 1=X, 2=CIRCLE, 3=TRIANGLE** (common order).
     if (s.startsWith('BUTTON')) {
       final digits = RegExp(r'(\d+)').allMatches(s).map((m) => m.group(1)).toList();
       if (digits.isNotEmpty) {
@@ -226,13 +274,36 @@ class GamepadService {
     };
     if (canonical.contains(s)) return s;
 
-    // Fallback to the raw (uppercased) string
+    // Fallback
     return s.isEmpty ? 'BUTTON' : s;
   }
 
-  bool _looksLikeTrigger(String normKey) {
-    return normKey == 'L2' || normKey == 'R2';
+  /// AXIS normalizer to canonical names:
+  /// LEFT_X, LEFT_Y, RIGHT_X, RIGHT_Y, and (when reported as axes) L2/R2.
+  String _normalizeAxis(String raw) {
+    var s = raw.toUpperCase().replaceAll(' ', '').replaceAll('-', '_');
+
+    // Left stick
+    if (s == 'LX' || s == 'LEFTX' || s == 'LEFT_X' || s == 'AXIS_X' || s == 'X') return 'LEFT_X';
+    if (s == 'LY' || s == 'LEFTY' || s == 'LEFT_Y' || s == 'AXIS_Y' || s == 'Y') return 'LEFT_Y';
+
+    // Right stick
+    if (s == 'RX' || s == 'RIGHTX' || s == 'RIGHT_X' || s == 'AXIS_RX' || s == 'Z')  {
+      return 'RIGHT_X';
+    }
+    if (s == 'RY' || s == 'RIGHTY' || s == 'RIGHT_Y' || s == 'AXIS_RY' || s == 'W') {
+      return 'RIGHT_Y';
+    }
+
+    // Triggers as axes
+    if (s == 'LTRIGGER' || s == 'LEFTTRIGGER' || s == 'L2' || s == 'AXIS_Z')   return 'L2';
+    if (s == 'RTRIGGER' || s == 'RIGHTTRIGGER' || s == 'R2' || s == 'AXIS_RZ') return 'R2';
+
+    // Default: treat as left stick X
+    return 'LEFT_X';
   }
+
+  bool _looksLikeTrigger(String normKey) => normKey == 'L2' || normKey == 'R2';
 
   // Convert canonical key to nice PS-style label shown in UI
   String _mapToPs5(String normKey) {
@@ -258,6 +329,35 @@ class GamepadService {
     }
   }
 
+  /// Handle trigger axes (0..1) with the same hysteresis used for button-like events.
+  void _handleTriggerEdge(String key, double v01) {
+    final wasDown = _isDown[key] ?? false;
+    bool nowDown;
+    if (!wasDown) {
+      nowDown = v01 >= _pressThreshold;
+    } else {
+      nowDown = v01 >= _releaseThreshold;
+    }
+    _lastVal[key] = v01;
+    _isDown[key]  = nowDown;
+
+    if (!wasDown && nowDown) {
+      final now = DateTime.now();
+      if (now.difference(_lastUiEmit) >= _minUiInterval) {
+        _lastUiEmit = now;
+        _emitPress(key);
+      }
+    }
+  }
+
+  /// Map [-1..+1] -> [0..1] for triggers reported as axes.
+  double _toUnitInterval(double vAxis) {
+    if (vAxis < 0) {
+      return ((vAxis + 1.0) / 2.0).clamp(0.0, 1.0);
+    }
+    return vAxis.clamp(0.0, 1.0);
+  }
+
   Future<void> dispose() async {
     await _sub?.cancel();
     _sub = null;
@@ -267,5 +367,6 @@ class GamepadService {
     _starting = false;
     _isDown.clear();
     _lastVal.clear();
+    await _pressCtrl.close();
   }
 }
