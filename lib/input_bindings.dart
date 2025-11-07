@@ -19,6 +19,7 @@ class CanonicalBtn {
   static const String r3 = 'R3';
   static const String share   = 'SHARE';
   static const String options = 'OPTIONS';
+  static const String ps      = 'PS'; // optional but supported
 
   // D-Pad
   static const String dpadUp    = 'DPAD_UP';
@@ -29,24 +30,26 @@ class CanonicalBtn {
   /// Set of all allowed canonical names (used to validate).
   static const Set<String> all = {
     cross, circle, square, triangle,
-    l1, r1, l2, r2, l3, r3, share, options,
+    l1, r1, l2, r2, l3, r3, share, options, ps,
     dpadUp, dpadDown, dpadLeft, dpadRight,
   };
 }
 
 /// Map PS5-style pretty labels ⇄ our canonical strings.
 String? psLabelToCanonical(String label) {
-  final t = label.trim().toUpperCase();
+  if (label.trim().isEmpty) return null;
 
-  // Normalize some punctuation/spacing variants proactively
-  final s = t
+  // We keep arrow characters because UI shows them; just normalize case/spacing/hyphens.
+  final t = label.trim();
+  final up = t
       .replaceAll('—', '-') // em-dash -> hyphen
       .replaceAll('–', '-') // en-dash -> hyphen
       .replaceAll(RegExp(r'\s+'), ' ')
+      .toUpperCase()
       .trim();
 
-  switch (s) {
-    // Face buttons
+  switch (up) {
+    // Face buttons (including pretty forms)
     case 'X':
     case '✕':
     case 'CROSS':
@@ -103,7 +106,12 @@ String? psLabelToCanonical(String label) {
     case 'START':
       return CanonicalBtn.options;
 
-    // D-Pad / POV hats
+    case 'PS':
+    case 'HOME':
+    case 'GUIDE':
+      return CanonicalBtn.ps;
+
+    // D-Pad / POV hats — word forms
     case 'UP':
     case 'DPAD UP':
     case 'D-PAD UP':
@@ -132,6 +140,20 @@ String? psLabelToCanonical(String label) {
     case 'HAT RIGHT':
       return CanonicalBtn.dpadRight;
 
+    // D-Pad / POV hats — arrow-label forms used in Configure UI
+    case 'D-PAD ↑':
+    case 'DPAD ↑':
+      return CanonicalBtn.dpadUp;
+    case 'D-PAD ↓':
+    case 'DPAD ↓':
+      return CanonicalBtn.dpadDown;
+    case 'D-PAD ←':
+    case 'DPAD ←':
+      return CanonicalBtn.dpadLeft;
+    case 'D-PAD →':
+    case 'DPAD →':
+      return CanonicalBtn.dpadRight;
+
     default:
       return null;
   }
@@ -151,6 +173,7 @@ String canonicalToPsLabel(String canonical) {
     case CanonicalBtn.r3:       return 'R3';
     case CanonicalBtn.share:    return 'Share';
     case CanonicalBtn.options:  return 'Options';
+    case CanonicalBtn.ps:       return 'PS';
     case CanonicalBtn.dpadUp:    return 'D-Pad ↑';
     case CanonicalBtn.dpadDown:  return 'D-Pad ↓';
     case CanonicalBtn.dpadLeft:  return 'D-Pad ←';
@@ -169,7 +192,7 @@ String? _normalizeToCanonical(String raw) {
   if (CanonicalBtn.all.contains(up)) return up;
 
   // Convert from pretty/alias to canonical.
-  final viaLabel = psLabelToCanonical(up);
+  final viaLabel = psLabelToCanonical(raw);
   if (viaLabel != null) return viaLabel;
 
   // Extra tolerant aliases sometimes seen from device names/OS:
@@ -213,7 +236,7 @@ class InputBindings {
       // Camera
       AppAction.cameraAnglePlus:  CanonicalBtn.dpadUp,
       AppAction.cameraAngleMinus: CanonicalBtn.dpadDown,
-      AppAction.flipCamera:       CanonicalBtn.r3,
+      AppAction.flipCamera:       CanonicalBtn.r3,   // now that L3/R3 are supported
 
       // Servo (via D-Pad)
       AppAction.servoUp:    CanonicalBtn.dpadUp,

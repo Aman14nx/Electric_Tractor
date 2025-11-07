@@ -11,32 +11,52 @@ import 'input_bindings.dart';
 /// SHARE, OPTIONS, TOUCHPAD, PS, DPAD_UP/DOWN/LEFT/RIGHT.
 String? psLabelToCanonical(String label) {
   if (label.isEmpty) return null;
-  final s = label.trim().toLowerCase();
 
-  if (s == 'x' || s.contains('cross')) return 'X';
-  if (s == 'o' || s.contains('circle') || s.contains('◯') || s.contains('○')) return 'CIRCLE';
-  if (s.contains('square') || s == '□') return 'SQUARE';
-  if (s.contains('triangle') || s == '△') return 'TRIANGLE';
+  // Preserve arrows (↑ ↓ ← →) but normalize spacing and case
+  final raw = label.trim();
+  final up = raw
+      .replaceAll('—', '-') // em-dash -> hyphen
+      .replaceAll('–', '-') // en-dash -> hyphen
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .toUpperCase()
+      .trim();
 
-  if (s == 'l1' || s.contains('lb')) return 'L1';
-  if (s == 'r1' || s.contains('rb')) return 'R1';
-  if (s == 'l2' || s.contains('lt')) return 'L2';
-  if (s == 'r2' || s.contains('rt')) return 'R2';
-  if (s == 'l3') return 'L3';
-  if (s == 'r3') return 'R3';
+  // Face
+  if (up == 'X' || up == '✕' || up == 'CROSS' || up == '✕ CROSS') return 'X';
+  if (up == 'O' || up == '○' || up == 'CIRCLE' || up == '○ CIRCLE') return 'CIRCLE';
+  if (up == '□' || up == 'SQUARE' || up == '□ SQUARE') return 'SQUARE';
+  if (up == '△' || up == 'TRIANGLE' || up == '△ TRIANGLE') return 'TRIANGLE';
 
-  if (s.contains('share') || s.contains('select')) return 'SHARE';
-  if (s.contains('options') || s.contains('start') || s.contains('menu')) return 'OPTIONS';
-  if (s.contains('touch')) return 'TOUCHPAD';
-  if (s == 'ps' || s.contains('playstation')) return 'PS';
+  // Shoulders / triggers
+  if (up == 'L1' || up == 'LB') return 'L1';
+  if (up == 'R1' || up == 'RB') return 'R1';
+  if (up == 'L2' || up == 'LT') return 'L2';
+  if (up == 'R2' || up == 'RT') return 'R2';
 
-  if (s.contains('dpad') && s.contains('up')) return 'DPAD_UP';
-  if (s.contains('dpad') && s.contains('down')) return 'DPAD_DOWN';
-  if (s.contains('dpad') && s.contains('left')) return 'DPAD_LEFT';
-  if (s.contains('dpad') && s.contains('right')) return 'DPAD_RIGHT';
+  // Stick presses
+  if (up == 'L3') return 'L3';
+  if (up == 'R3') return 'R3';
 
-  // Fallback for already-canonical tokens
-  final upper = label.trim().toUpperCase();
+  // System
+  if (up == 'SHARE' || up == 'VIEW' || up == 'SELECT') return 'SHARE';
+  if (up == 'OPTIONS' || up == 'MENU' || up == 'START') return 'OPTIONS';
+  if (up == 'TOUCHPAD' || up == 'TOUCH PAD' || up == 'TOUCH-PAD') return 'TOUCHPAD';
+  if (up == 'PS' || up == 'HOME' || up == 'GUIDE' || up == 'PS BUTTON') return 'PS';
+
+  // D-Pad words
+  if (up == 'UP' || up == 'DPAD UP' || up == 'D-PAD UP' || up == 'POV UP' || up == 'HAT UP') return 'DPAD_UP';
+  if (up == 'DOWN' || up == 'DPAD DOWN' || up == 'D-PAD DOWN' || up == 'POV DOWN' || up == 'HAT DOWN') return 'DPAD_DOWN';
+  if (up == 'LEFT' || up == 'DPAD LEFT' || up == 'D-PAD LEFT' || up == 'POV LEFT' || up == 'HAT LEFT') return 'DPAD_LEFT';
+  if (up == 'RIGHT' || up == 'DPAD RIGHT' || up == 'D-PAD RIGHT' || up == 'POV RIGHT' || up == 'HAT RIGHT') return 'DPAD_RIGHT';
+
+  // D-Pad arrow labels (from Configure sheet)
+  if (up == 'D-PAD ↑' || up == 'DPAD ↑') return 'DPAD_UP';
+  if (up == 'D-PAD ↓' || up == 'DPAD ↓') return 'DPAD_DOWN';
+  if (up == 'D-PAD ←' || up == 'DPAD ←') return 'DPAD_LEFT';
+  if (up == 'D-PAD →' || up == 'DPAD →') return 'DPAD_RIGHT';
+
+  // Already-canonical fallback
+  final upper = raw.toUpperCase();
   const known = {
     'X','CIRCLE','SQUARE','TRIANGLE',
     'L1','R1','L2','R2','L3','R3',
@@ -48,8 +68,8 @@ String? psLabelToCanonical(String label) {
 
 String canonicalToPsLabel(String canonical) {
   switch (canonical.trim().toUpperCase()) {
-    case 'X': return 'X Cross';
-    case 'CIRCLE': return 'O Circle';
+    case 'X': return '✕ Cross';
+    case 'CIRCLE': return '○ Circle';
     case 'SQUARE': return '□ Square';
     case 'TRIANGLE': return '△ Triangle';
     case 'L1': return 'L1';
@@ -61,7 +81,7 @@ String canonicalToPsLabel(String canonical) {
     case 'SHARE': return 'Share';
     case 'OPTIONS': return 'Options';
     case 'TOUCHPAD': return 'Touchpad';
-    case 'PS': return 'PS Button';
+    case 'PS': return 'PS';
     case 'DPAD_UP': return 'D-Pad ↑';
     case 'DPAD_DOWN': return 'D-Pad ↓';
     case 'DPAD_LEFT': return 'D-Pad ←';
@@ -107,6 +127,26 @@ class ControllerStore {
     if (!box.containsKey(_CK.connected)) { await box.put(_CK.connected, false); }
     if (!box.containsKey(_CK.mapping))   {
       await box.put(_CK.mapping, <String, String>{}); // start empty
+    }
+
+    // Lightweight migration: coerce any legacy labels to canonical
+    try {
+      final current = _getStorageMap();
+      if (current.isNotEmpty) {
+        bool changed = false;
+        final migrated = <String, String>{};
+        current.forEach((k, v) {
+          final canon = psLabelToCanonical(v) ?? v.toUpperCase();
+          if (canon != v) changed = true;
+          migrated[k.toUpperCase()] = canon;
+        });
+        if (changed) {
+          _debug('Migrating ${current.length} mapping entries to canonical form.');
+          await box.put(_CK.mapping, migrated);
+        }
+      }
+    } catch (e) {
+      _debug('Migration skipped due to error: $e');
     }
 
     _lastNonEmptyStorage = _getStorageMap();
@@ -310,7 +350,8 @@ class ControllerStore {
     final normalized = <String, String>{};
     byKey.forEach((k, v) {
       if (k.trim().isEmpty || v.trim().isEmpty) return;
-      normalized[k.trim().toUpperCase()] = v.trim().toUpperCase();
+      final canon = psLabelToCanonical(v) ?? v.trim().toUpperCase();
+      normalized[k.trim().toUpperCase()] = canon;
     });
 
     await _box.put(_CK.mapping, normalized);

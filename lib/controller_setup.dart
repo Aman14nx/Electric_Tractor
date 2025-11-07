@@ -2,10 +2,17 @@
 import 'package:flutter/material.dart';
 import 'controller_store.dart';
 
-/// Controller mapping sheet (PS5-focused).
-/// Includes: L1/R1/L2/R2, D-Pad (↑ ↓ ← →), □ △ ✕ ◯
-/// Actions: Throttle +/−, Servo ↑/↓/←/→, Camera Angle +/−, Flip Camera,
-/// Mode Toggle, Boost Link, Drop Link, Preset +/−, E-STOP
+/// Controller mapping sheet (PS-style).
+/// - Stores canonical keys (e.g., DPAD_UP, L3, SHARE, LEFT_X) in ControllerStore
+/// - Displays pretty labels (e.g., "D-Pad ↑", "L3", "Share", "L.X") in the UI
+///
+/// Canonical keys this page supports:
+/// Face: X, CIRCLE, SQUARE, TRINANGLE
+/// Shoulders/Triggers: L1, R1, L2, R2
+/// Sticks (buttons): L3, R3
+/// System: SHARE, OPTIONS
+/// D-Pad: DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT
+/// Axes (analog): LEFT_X, LEFT_Y, RIGHT_X, RIGHT_Y
 class ControllerSetupSheet extends StatefulWidget {
   const ControllerSetupSheet({super.key});
 
@@ -19,84 +26,136 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
     // Safety / global
     'E-STOP',
     'Mode Toggle',
-    // Speed (throttle nudges)
+
+    // Analog controls (NEW)
+    'Steering (L)',
+    'Speed (R)',
+
+    // Speed (throttle nudges via buttons)
     'Throttle +',
     'Throttle −',
+
     // Presets
     'Preset +',
     'Preset −',
+
     // Link mock actions
     'Boost Link',
     'Drop Link',
+
     // Camera
     'Camera Angle +',
     'Camera Angle −',
     'Flip Camera',
-    // Servo (via D-Pad)
+
+    // Servo (typically D-Pad)
     'Servo ↑',
     'Servo ↓',
     'Servo ←',
     'Servo →',
   ];
 
-  // === PS5 button set (exactly what you requested) ===
-  final List<String> _ps5Buttons = const [
-    'L1',
-    'R1',
-    'L2',
-    'R2',
-    'D-Pad ↑',
-    'D-Pad ↓',
-    'D-Pad ←',
-    'D-Pad →',
-    '□ Square',
-    '△ Triangle',
-    '✕ Cross',
-    '◯ Circle',
+  // === Canonical buttons/axes with pretty labels ===
+  // We store canonical in the mapping, but show the labels in UI.
+  final List<_BtnOption> _btnOptions = const [
+    // D-Pad (replaces any old "POV" naming)
+    _BtnOption(label: 'D-Pad ↑', canonical: 'DPAD_UP'),
+    _BtnOption(label: 'D-Pad ↓', canonical: 'DPAD_DOWN'),
+    _BtnOption(label: 'D-Pad ←', canonical: 'DPAD_LEFT'),
+    _BtnOption(label: 'D-Pad →', canonical: 'DPAD_RIGHT'),
+
+    // Shoulders / triggers
+    _BtnOption(label: 'L1', canonical: 'L1'),
+    _BtnOption(label: 'R1', canonical: 'R1'),
+    _BtnOption(label: 'L2', canonical: 'L2'),
+    _BtnOption(label: 'R2', canonical: 'R2'),
+
+    // Sticks pressed
+    _BtnOption(label: 'L3', canonical: 'L3'),
+    _BtnOption(label: 'R3', canonical: 'R3'),
+
+    // System
+    _BtnOption(label: 'Share',   canonical: 'SHARE'),
+    _BtnOption(label: 'Options', canonical: 'OPTIONS'),
+
+    // Face
+    _BtnOption(label: '□ Square',   canonical: 'SQUARE'),
+    _BtnOption(label: '△ Triangle', canonical: 'TRIANGLE'),
+    _BtnOption(label: '✕ Cross',    canonical: 'X'),
+    _BtnOption(label: '◯ Circle',   canonical: 'CIRCLE'),
+
+    // --- Analog axes (NEW) ---
+    _BtnOption(label: 'L.X', canonical: 'LEFT_X'),
+    _BtnOption(label: 'L.Y', canonical: 'LEFT_Y'),
+    _BtnOption(label: 'R.X', canonical: 'RIGHT_X'),
+    _BtnOption(label: 'R.Y', canonical: 'RIGHT_Y'),
   ];
 
-  // action -> button
+  // quick lookup maps
+  late final Map<String, String> _canonicalToLabel = {
+    for (final b in _btnOptions) b.canonical: b.label
+  };
+  late final Map<String, String> _labelToCanonical = {
+    for (final b in _btnOptions) b.label: b.canonical
+  };
+
+  // action -> canonical input (store canonical, not label)
   late Map<String, String?> _mapping;
 
   bool _saving = false;
   bool _loadedFromStore = false;
 
-  // Defaults (a sensible layout to start with)
+  // Defaults (canonical values)
   Map<String, String?> get _defaultMap => {
-        'E-STOP': '✕ Cross',
-        'Mode Toggle': '◯ Circle',
+        // Safety/global
+        'E-STOP': 'X',               // ✕ Cross
+        'Mode Toggle': 'CIRCLE',     // ◯ Circle
+
+        // Analog defaults (NEW)
+        'Steering (L)': 'LEFT_X',    // left stick X for steering
+        'Speed (R)':    'RIGHT_Y',   // right stick Y for throttle
+
+        // Button nudges / presets
         'Throttle +': 'R2',
         'Throttle −': 'L2',
         'Preset +': 'R1',
         'Preset −': 'L1',
-        'Boost Link': '△ Triangle',
-        'Drop Link': '□ Square',
-        'Camera Angle +': 'D-Pad ↑',
-        'Camera Angle −': 'D-Pad ↓',
-        'Flip Camera': 'D-Pad →',
-        'Servo ↑': 'D-Pad ↑',
-        'Servo ↓': 'D-Pad ↓',
-        'Servo ←': 'D-Pad ←',
-        'Servo →': 'D-Pad →',
+
+        // Link mock
+        'Boost Link': 'TRIANGLE',    // △
+        'Drop Link':  'SQUARE',      // □
+
+        // Camera & Servo
+        'Camera Angle +': 'DPAD_UP',
+        'Camera Angle −': 'DPAD_DOWN',
+        'Flip Camera':     'DPAD_RIGHT',
+        'Servo ↑': 'DPAD_UP',
+        'Servo ↓': 'DPAD_DOWN',
+        'Servo ←': 'DPAD_LEFT',
+        'Servo →': 'DPAD_RIGHT',
       };
 
   @override
   void initState() {
     super.initState();
     _mapping = {for (final a in _actions) a: null};
-
-    // Try to preload from ControllerStore if available; fallback to defaults.
     _preloadFromStoreOrDefaults();
   }
 
   void _preloadFromStoreOrDefaults() {
-    // ControllerStore.instance.init() should have been called in main.dart already.
-    // We try to read mapping immediately (Hive box already opened in main).
+    // Load whatever is stored. If older saves used pretty labels, convert them to canonical.
     final saved = ControllerStore.instance.mapping; // Map<String,String>
     if (saved.isNotEmpty) {
       setState(() {
         for (final a in _actions) {
-          _mapping[a] = saved[a]; // may be null
+          final raw = saved[a];
+          if (raw == null) {
+            _mapping[a] = null;
+            continue;
+          }
+          // If already canonical keep it; else translate from old label to canonical.
+          final canonical = _translateToCanonical(raw);
+          _mapping[a] = canonical;
         }
         _enforceUniqueness();
         _loadedFromStore = true;
@@ -105,6 +164,46 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
       _applyDefaults();
       _loadedFromStore = true;
     }
+  }
+
+  String _translateToCanonical(String stored) {
+    final s = stored.trim();
+
+    // If it's already one of our canonical keys, return as-is.
+    const canonSet = {
+      'X','CIRCLE','SQUARE','TRIANGLE',
+      'L1','R1','L2','R2','L3','R3',
+      'SHARE','OPTIONS',
+      'DPAD_UP','DPAD_DOWN','DPAD_LEFT','DPAD_RIGHT',
+      // Axes:
+      'LEFT_X','LEFT_Y','RIGHT_X','RIGHT_Y',
+    };
+    if (canonSet.contains(s)) return s;
+
+    // Otherwise try to map from pretty labels to canonical.
+    if (_labelToCanonical.containsKey(s)) {
+      return _labelToCanonical[s]!;
+    }
+
+    // Legacy "POV" variants
+    final up = s.toUpperCase();
+    if (up.contains('POV')) {
+      if (up.contains('UP') || s.contains('↑')) return 'DPAD_UP';
+      if (up.contains('DOWN') || s.contains('↓')) return 'DPAD_DOWN';
+      if (up.contains('LEFT') || s.contains('←')) return 'DPAD_LEFT';
+      if (up.contains('RIGHT') || s.contains('→')) return 'DPAD_RIGHT';
+    }
+
+    // Legacy "D-Pad Arrow" wording
+    if (up.contains('D-PAD') || up.contains('DPAD')) {
+      if (up.contains('UP') || s.contains('↑')) return 'DPAD_UP';
+      if (up.contains('DOWN') || s.contains('↓')) return 'DPAD_DOWN';
+      if (up.contains('LEFT') || s.contains('←')) return 'DPAD_LEFT';
+      if (up.contains('RIGHT') || s.contains('→')) return 'DPAD_RIGHT';
+    }
+
+    // If unknown, keep original string (so user sees something) — but it won't match at runtime.
+    return s;
   }
 
   void _applyDefaults() {
@@ -130,7 +229,7 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
       final b = _mapping[a];
       if (b == null) continue;
       if (seen.contains(b)) {
-        _mapping[a] = null; // drop duplicates; first winner keeps it
+        _mapping[a] = null; // first one wins
       } else {
         seen.add(b);
       }
@@ -138,7 +237,7 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
   }
 
   Future<void> _assign(String action) async {
-    final chosen = await showModalBottomSheet<String>(
+    final chosenCanonical = await showModalBottomSheet<String>(
       context: context,
       useSafeArea: true,
       showDragHandle: true,
@@ -146,28 +245,29 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
         borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
       ),
       builder: (ctx) => _ButtonPicker(
-        buttons: _ps5Buttons,
-        currentMapping: _mapping,
+        options: _btnOptions,
+        currentMappingCanonical: _mapping,
       ),
     );
 
-    if (chosen == null) return;
+    if (chosenCanonical == null) return;
 
-    // Ensure uniqueness: remove this button from any other action first
     setState(() {
+      // Ensure uniqueness
       for (final a in _actions) {
-        if (_mapping[a] == chosen) _mapping[a] = null;
+        if (_mapping[a] == chosenCanonical) _mapping[a] = null;
       }
-      _mapping[action] = chosen;
+      _mapping[action] = chosenCanonical;
     });
   }
 
-  Map<String, String> _cleanedMapping() {
+  Map<String, String> _cleanedMappingForStore() {
+    // Persist canonical values only
     final out = <String, String>{};
     for (final a in _actions) {
-      final b = _mapping[a];
-      if (a.trim().isNotEmpty && (b != null) && b.trim().isNotEmpty) {
-        out[a.trim()] = b.trim();
+      final c = _mapping[a];
+      if (a.trim().isNotEmpty && (c != null) && c.trim().isNotEmpty) {
+        out[a.trim()] = c.trim();
       }
     }
     return out;
@@ -177,9 +277,9 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
     if (_saving) return;
     setState(() => _saving = true);
     try {
-      final cleaned = _cleanedMapping();
+      final cleaned = _cleanedMappingForStore();
 
-      // Persist atomically to Hive via ControllerStore.
+      // Save canonical keys to the store
       await ControllerStore.instance.setMapping(cleaned);
 
       if (!mounted) return;
@@ -187,8 +287,13 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
         SnackBar(content: Text('Saved ${cleaned.length} binding(s).')),
       );
 
-      // Preserve your previous behavior: also return the mapping to caller.
-      Navigator.pop(context, _mapping);
+      // Return the display-oriented map for any caller (pretty labels)
+      final pretty = {
+        for (final e in _mapping.entries)
+          e.key: (e.value == null ? null : _canonicalToLabel[e.value!] ?? e.value!)
+      };
+
+      Navigator.pop(context, pretty);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -234,7 +339,7 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
                     const Icon(Icons.videogame_asset),
                     const SizedBox(width: 8),
                     const Text(
-                      'Controller Setup (PS5)',
+                      'Controller Setup',
                       style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
                     ),
                     const Spacer(),
@@ -265,12 +370,15 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
                           separatorBuilder: (_, __) => const SizedBox(height: 8),
                           itemBuilder: (context, i) {
                             final action = _actions[i];
-                            final button = _mapping[action];
+                            final canonical = _mapping[action];
+                            final label = canonical == null
+                                ? null
+                                : (_canonicalToLabel[canonical] ?? canonical);
                             return _MappingRow(
                               action: action,
-                              button: button,
+                              buttonLabel: label,
                               onAssign: () => _assign(action),
-                              onUnassign: button == null
+                              onUnassign: canonical == null
                                   ? null
                                   : () => setState(() => _mapping[action] = null),
                             );
@@ -299,16 +407,16 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
   }
 }
 
-// --- A single mapping row (action ↔ button) ---
+// --- A single mapping row (action ↔ input) ---
 class _MappingRow extends StatelessWidget {
   final String action;
-  final String? button;
+  final String? buttonLabel; // pretty label for chip
   final VoidCallback onAssign;
   final VoidCallback? onUnassign;
 
   const _MappingRow({
     required this.action,
-    required this.button,
+    required this.buttonLabel,
     required this.onAssign,
     required this.onUnassign,
   });
@@ -332,9 +440,9 @@ class _MappingRow extends StatelessWidget {
               style: const TextStyle(fontWeight: FontWeight.w600),
             ),
           ),
-          if (button != null) ...[
+          if (buttonLabel != null) ...[
             Chip(
-              label: Text(button!),
+              label: Text(buttonLabel!),
               deleteIcon: const Icon(Icons.close),
               onDeleted: onUnassign,
             ),
@@ -357,19 +465,19 @@ class _MappingRow extends StatelessWidget {
   }
 }
 
-// --- Button picker list (PS5 buttons only) ---
+// --- Button/axis picker (shows pretty labels, returns canonical) ---
 class _ButtonPicker extends StatelessWidget {
-  final List<String> buttons;
-  final Map<String, String?> currentMapping;
+  final List<_BtnOption> options;
+  final Map<String, String?> currentMappingCanonical;
 
   const _ButtonPicker({
-    required this.buttons,
-    required this.currentMapping,
+    required this.options,
+    required this.currentMappingCanonical,
   });
 
   @override
   Widget build(BuildContext context) {
-    final taken = currentMapping.values.whereType<String>().toSet();
+    final takenCanonicals = currentMappingCanonical.values.whereType<String>().toSet();
 
     return SafeArea(
       child: Padding(
@@ -378,7 +486,7 @@ class _ButtonPicker extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             const Text(
-              'Select PS5 Button',
+              'Select Input',
               style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 6),
@@ -386,15 +494,15 @@ class _ButtonPicker extends StatelessWidget {
             Flexible(
               child: ListView.builder(
                 shrinkWrap: true,
-                itemCount: buttons.length,
+                itemCount: options.length,
                 itemBuilder: (context, i) {
-                  final btn = buttons[i];
-                  final isTaken = taken.contains(btn);
+                  final opt = options[i];
+                  final isTaken = takenCanonicals.contains(opt.canonical);
                   return ListTile(
-                    title: Text(btn),
+                    title: Text(opt.label),
                     subtitle: isTaken ? const Text('Currently assigned') : null,
                     trailing: isTaken ? const Icon(Icons.link, size: 18) : null,
-                    onTap: () => Navigator.pop(context, btn),
+                    onTap: () => Navigator.pop(context, opt.canonical),
                   );
                 },
               ),
@@ -404,4 +512,11 @@ class _ButtonPicker extends StatelessWidget {
       ),
     );
   }
+}
+
+// Simple value object for picker options
+class _BtnOption {
+  final String label;
+  final String canonical;
+  const _BtnOption({required this.label, required this.canonical});
 }

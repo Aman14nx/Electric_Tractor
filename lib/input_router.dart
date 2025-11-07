@@ -27,6 +27,7 @@ class InputRouter {
   ValueListenable<Box>? _boxListenable;
   VoidCallback? _storeListener;
   VoidCallback? _pressedListener;
+  StreamSubscription<String>? _canonicalPressSub; // NEW: subscribe to canonical presses
 
   bool _started = false;
 
@@ -37,7 +38,16 @@ class InputRouter {
     // Initial load of bindings.
     _refreshBindingsFromStore();
 
-    // 1) Listen to PS-style UI labels from GamepadService and convert to canonical button.
+    // (A) Primary path: listen to canonical presses emitted by GamepadService.
+    _canonicalPressSub = GamepadService.instance.canonicalPresses.listen(
+      (canonical) => _handleRawButton(canonical),
+      onError: (e, st) {
+        // ignore: avoid_print
+        print('[InputRouter] canonicalPresses error: $e');
+      },
+    );
+
+    // (B) Back-compat fallback: listen to UI labels if something still uses lastPressed.
     _pressedListener = () {
       final label = GamepadService.instance.lastPressed.value;
       if (label == null) return;
@@ -47,7 +57,7 @@ class InputRouter {
     };
     GamepadService.instance.lastPressed.addListener(_pressedListener!);
 
-    // 2) Watch mapping changes in Hive (via ControllerStore.listenable).
+    // (C) Watch mapping changes in Hive (via ControllerStore.listenable).
     _boxListenable = ControllerStore.instance.listenable(keys: const ['mapping']);
     _storeListener = _refreshBindingsFromStore;
     _boxListenable!.addListener(_storeListener!);
@@ -57,6 +67,11 @@ class InputRouter {
     if (_pressedListener != null) {
       GamepadService.instance.lastPressed.removeListener(_pressedListener!);
       _pressedListener = null;
+    }
+
+    if (_canonicalPressSub != null) {
+      await _canonicalPressSub!.cancel();
+      _canonicalPressSub = null;
     }
 
     if (_boxListenable != null && _storeListener != null) {
@@ -93,30 +108,49 @@ class InputRouter {
     lastAction.value = action;
   }
 
-  /// Convert PS-style label (e.g., '× (Cross)', '○ (Circle)', 'D-Pad Up')
+  /// Convert PS-style label (e.g., '× (Cross)', '○ (Circle)', 'D-Pad ↑')
   /// into our canonical key ('X', 'CIRCLE', 'DPAD_UP', ...).
+  /// This is a fallback; primary input comes from canonicalPresses.
   String? _canonicalFromUiLabel(String label) {
-    final s = label.toUpperCase();
+    final up = label
+        .replaceAll('—', '-') // normalize dashes
+        .replaceAll('–', '-')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .toUpperCase()
+        .trim();
 
     // Shapes (handle symbols and words)
-    if (s.contains('TRIANGLE') || s.contains('△')) return 'TRIANGLE';
-    if (s.contains('CIRCLE')   || s.contains('○')) return 'CIRCLE';
-    if (s.contains('SQUARE')   || s.contains('□')) return 'SQUARE';
-    if (s.contains('CROSS')    || s.contains('×') || s.contains('X')) return 'X';
+    if (up.contains('TRIANGLE') || up.contains('△')) return 'TRIANGLE';
+    if (up.contains('CIRCLE')   || up.contains('○') || up == 'O') return 'CIRCLE';
+    if (up.contains('SQUARE')   || up.contains('□')) return 'SQUARE';
+    if (up.contains('CROSS')    || up.contains('×') || up == 'X') return 'X';
 
-    // D-Pad
-    if (s.contains('D-PAD UP')    || s.contains('DPAD UP'))    return 'DPAD_UP';
-    if (s.contains('D-PAD DOWN')  || s.contains('DPAD DOWN'))  return 'DPAD_DOWN';
-    if (s.contains('D-PAD LEFT')  || s.contains('DPAD LEFT'))  return 'DPAD_LEFT';
-    if (s.contains('D-PAD RIGHT') || s.contains('DPAD RIGHT')) return 'DPAD_RIGHT';
+    // D-Pad word forms
+    if (up.contains('D-PAD UP')    || up.contains('DPAD UP')    || up == 'UP')    return 'DPAD_UP';
+    if (up.contains('D-PAD DOWN')  || up.contains('DPAD DOWN')  || up == 'DOWN')  return 'DPAD_DOWN';
+    if (up.contains('D-PAD LEFT')  || up.contains('DPAD LEFT')  || up == 'LEFT')  return 'DPAD_LEFT';
+    if (up.contains('D-PAD RIGHT') || up.contains('DPAD RIGHT') || up == 'RIGHT') return 'DPAD_RIGHT';
+    // D-Pad arrow forms
+    if (up.contains('D-PAD ↑') || up.contains('DPAD ↑')) return 'DPAD_UP';
+    if (up.contains('D-PAD ↓') || up.contains('DPAD ↓')) return 'DPAD_DOWN';
+    if (up.contains('D-PAD ←') || up.contains('DPAD ←')) return 'DPAD_LEFT';
+    if (up.contains('D-PAD →') || up.contains('DPAD →')) return 'DPAD_RIGHT';
 
     // Shoulders / triggers
-    if (s.contains('L1')) return 'L1';
-    if (s.contains('R1')) return 'R1';
-    if (s.contains('L2')) return 'L2';
-    if (s.contains('R2')) return 'R2';
+    if (up.contains('L1') || up == 'LB') return 'L1';
+    if (up.contains('R1') || up == 'RB') return 'R1';
+    if (up.contains('L2') || up == 'LT') return 'L2';
+    if (up.contains('R2') || up == 'RT') return 'R2';
 
-    // Otherwise we don’t care (PS/Share/Options/L3/R3) for now
+    // Sticks press
+    if (up.contains('L3')) return 'L3';
+    if (up.contains('R3')) return 'R3';
+
+    // System buttons
+    if (up.contains('OPTIONS') || up == 'MENU' || up == 'START') return 'OPTIONS';
+    if (up.contains('SHARE')   || up == 'VIEW' || up == 'SELECT') return 'SHARE';
+    if (up == 'PS' || up == 'HOME' || up == 'GUIDE' || up.contains('PS BUTTON')) return 'PS';
+
     return null;
   }
 
