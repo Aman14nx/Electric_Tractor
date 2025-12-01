@@ -1,8 +1,9 @@
 // lib/controller_setup.dart
 import 'package:flutter/material.dart';
 import 'controller_store.dart';
+import 'gamepad_service.dart'; // for ControllerFlavor + GamepadService.instance
 
-/// Controller mapping sheet (PS-style).
+/// Controller mapping sheet.
 /// - Stores canonical keys (e.g., DPAD_UP, L3, SHARE, LEFT_X) in ControllerStore
 /// - Displays pretty labels (e.g., "D-Pad ↑", "L3", "Share", "L.X") in the UI
 ///
@@ -27,7 +28,7 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
     'E-STOP',
     'Mode Toggle',
 
-    // Analog controls (NEW)
+    // Analog controls
     'Steering (L)',
     'Speed (R)',
 
@@ -58,7 +59,7 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
   // === Canonical buttons/axes with pretty labels ===
   // We store canonical in the mapping, but show the labels in UI.
   final List<_BtnOption> _btnOptions = const [
-    // D-Pad (replaces any old "POV" naming)
+    // D-Pad
     _BtnOption(label: 'D-Pad ↑', canonical: 'DPAD_UP'),
     _BtnOption(label: 'D-Pad ↓', canonical: 'DPAD_DOWN'),
     _BtnOption(label: 'D-Pad ←', canonical: 'DPAD_LEFT'),
@@ -78,13 +79,13 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
     _BtnOption(label: 'Share',   canonical: 'SHARE'),
     _BtnOption(label: 'Options', canonical: 'OPTIONS'),
 
-    // Face
+    // Face (PS-style labels; canonical keys work for both PS & Xbox/Logitech)
     _BtnOption(label: '□ Square',   canonical: 'SQUARE'),
     _BtnOption(label: '△ Triangle', canonical: 'TRIANGLE'),
     _BtnOption(label: '✕ Cross',    canonical: 'X'),
     _BtnOption(label: '◯ Circle',   canonical: 'CIRCLE'),
 
-    // --- Analog axes (NEW) ---
+    // Analog axes
     _BtnOption(label: 'L.X', canonical: 'LEFT_X'),
     _BtnOption(label: 'L.Y', canonical: 'LEFT_Y'),
     _BtnOption(label: 'R.X', canonical: 'RIGHT_X'),
@@ -108,10 +109,10 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
   // Defaults (canonical values)
   Map<String, String?> get _defaultMap => {
         // Safety/global
-        'E-STOP': 'X',               // ✕ Cross
-        'Mode Toggle': 'CIRCLE',     // ◯ Circle
+        'E-STOP': 'X',               // ✕ Cross (or A on Xbox/F310)
+        'Mode Toggle': 'CIRCLE',     // ◯ Circle (or B)
 
-        // Analog defaults (NEW)
+        // Analog defaults
         'Steering (L)': 'LEFT_X',    // left stick X for steering
         'Speed (R)':    'RIGHT_Y',   // right stick Y for throttle
 
@@ -122,8 +123,8 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
         'Preset −': 'L1',
 
         // Link mock
-        'Boost Link': 'TRIANGLE',    // △
-        'Drop Link':  'SQUARE',      // □
+        'Boost Link': 'TRIANGLE',    // △ (or Y)
+        'Drop Link':  'SQUARE',      // □ (or X)
 
         // Camera & Servo
         'Camera Angle +': 'DPAD_UP',
@@ -153,7 +154,6 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
             _mapping[a] = null;
             continue;
           }
-          // If already canonical keep it; else translate from old label to canonical.
           final canonical = _translateToCanonical(raw);
           _mapping[a] = canonical;
         }
@@ -171,12 +171,11 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
 
     // If it's already one of our canonical keys, return as-is.
     const canonSet = {
-      'X','CIRCLE','SQUARE','TRIANGLE',
-      'L1','R1','L2','R2','L3','R3',
-      'SHARE','OPTIONS',
-      'DPAD_UP','DPAD_DOWN','DPAD_LEFT','DPAD_RIGHT',
-      // Axes:
-      'LEFT_X','LEFT_Y','RIGHT_X','RIGHT_Y',
+      'X', 'CIRCLE', 'SQUARE', 'TRIANGLE',
+      'L1', 'R1', 'L2', 'R2', 'L3', 'R3',
+      'SHARE', 'OPTIONS',
+      'DPAD_UP', 'DPAD_DOWN', 'DPAD_LEFT', 'DPAD_RIGHT',
+      'LEFT_X', 'LEFT_Y', 'RIGHT_X', 'RIGHT_Y',
     };
     if (canonSet.contains(s)) return s;
 
@@ -194,7 +193,7 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
       if (up.contains('RIGHT') || s.contains('→')) return 'DPAD_RIGHT';
     }
 
-    // Legacy "D-Pad Arrow" wording
+    // Legacy "D-Pad" wording
     if (up.contains('D-PAD') || up.contains('DPAD')) {
       if (up.contains('UP') || s.contains('↑')) return 'DPAD_UP';
       if (up.contains('DOWN') || s.contains('↓')) return 'DPAD_DOWN';
@@ -202,7 +201,7 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
       if (up.contains('RIGHT') || s.contains('→')) return 'DPAD_RIGHT';
     }
 
-    // If unknown, keep original string (so user sees something) — but it won't match at runtime.
+    // If unknown, keep original string (so user sees something).
     return s;
   }
 
@@ -287,13 +286,17 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
         SnackBar(content: Text('Saved ${cleaned.length} binding(s).')),
       );
 
-      // Return the display-oriented map for any caller (pretty labels)
+      // Pretty labels for display
       final pretty = {
         for (final e in _mapping.entries)
           e.key: (e.value == null ? null : _canonicalToLabel[e.value!] ?? e.value!)
       };
 
-      Navigator.pop(context, pretty);
+      // 👇 This shape matches what right_body.dart expects (Map with connected + mapping)
+      Navigator.pop(context, {
+        'connected': true,
+        'mapping': pretty,
+      });
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -343,6 +346,38 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
                       style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
                     ),
                     const Spacer(),
+
+                    // Controller flavor selector (Auto / PS / Xbox/Logitech)
+                    ValueListenableBuilder<ControllerFlavor>(
+                      valueListenable: GamepadService.instance.controllerFlavor,
+                      builder: (context, flavor, _) {
+                        return DropdownButton<ControllerFlavor>(
+                          value: flavor,
+                          underline: const SizedBox.shrink(),
+                          onChanged: (newFlavor) {
+                            if (newFlavor == null) return;
+                            GamepadService.instance.setControllerFlavor(newFlavor);
+                            setState(() {});
+                          },
+                          items: const [
+                            DropdownMenuItem(
+                              value: ControllerFlavor.auto,
+                              child: Text('Auto'),
+                            ),
+                            DropdownMenuItem(
+                              value: ControllerFlavor.psLike,
+                              child: Text('PS-style'),
+                            ),
+                            DropdownMenuItem(
+                              value: ControllerFlavor.xboxLike,
+                              child: Text('Xbox / Logitech'),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+
+                    const SizedBox(width: 8),
                     OutlinedButton.icon(
                       onPressed: _clearAll,
                       icon: const Icon(Icons.clear),
@@ -386,7 +421,6 @@ class _ControllerSetupSheetState extends State<ControllerSetupSheet> {
                         ),
                 ),
 
-                // close
                 const SizedBox(height: 8),
                 Align(
                   alignment: Alignment.centerRight,

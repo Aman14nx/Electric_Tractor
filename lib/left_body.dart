@@ -20,6 +20,14 @@ class LeftBody extends StatelessWidget {
   /// When true, shows a "Steering..." badge to indicate motion (use to avoid collisions).
   final bool isSteering;
 
+  /// Optional per-wheel servo angles (deg).
+  /// If null, the UI falls back to [frontSteerDeg]/[rearSteerDeg] so nothing breaks
+  /// until true per-servo telemetry is wired.
+  final double? frontLeftSteerDeg;
+  final double? frontRightSteerDeg;
+  final double? rearLeftSteerDeg;
+  final double? rearRightSteerDeg;
+
   // Bottom image slot for team/fun photo (nullable).
   // Pass AssetImage('assets/team.jpg') or NetworkImage('https://...').
   final ImageProvider? teamImage;
@@ -37,10 +45,21 @@ class LeftBody extends StatelessWidget {
     this.tempC = 21.0,
     this.teamImage,
     this.imageCaption,
+    this.frontLeftSteerDeg,
+    this.frontRightSteerDeg,
+    this.rearLeftSteerDeg,
+    this.rearRightSteerDeg,
   });
 
   @override
   Widget build(BuildContext context) {
+    // Resolve per-wheel angles with safe fallbacks.
+    // This way the UI works immediately, and later you can pass real values.
+    final double fl = frontLeftSteerDeg ?? frontSteerDeg;
+    final double fr = frontRightSteerDeg ?? frontSteerDeg;
+    final double rl = rearLeftSteerDeg ?? (rearSteerDeg ?? frontSteerDeg);
+    final double rr = rearRightSteerDeg ?? (rearSteerDeg ?? frontSteerDeg);
+
     // Build the tiles once
     final tiles = <Widget>[
       _Tile(child: _SpeedGlance(speedMph: speedMph)),
@@ -48,13 +67,15 @@ class LeftBody extends StatelessWidget {
       _Tile(child: _LinkGlance(linkQuality: linkQuality)),
       const SizedBox(height: 16),
 
-      // 🔁 New Steering Compass (replaces RPM tile)
+      // 🔁 New 4-way Steering Compass (replaces single RPM/compass tile)
       _Tile(
-        child: _SteerCompassGlance(
+        child: _SteerCompassQuadGlance(
           mode: mode,
-          frontSteerDeg: frontSteerDeg,
-          rearSteerDeg: rearSteerDeg,
           isSteering: isSteering,
+          frontLeftDeg: fl,
+          frontRightDeg: fr,
+          rearLeftDeg: rl,
+          rearRightDeg: rr,
         ),
       ),
 
@@ -197,7 +218,175 @@ class _LinkGlance extends StatelessWidget {
   }
 }
 
-// 🔁 Steering Compass (new)
+// 🔁 4-way Steering Compass (quad view)
+class _SteerCompassQuadGlance extends StatelessWidget {
+  final String mode; // 'Road' | 'Field'
+  final double frontLeftDeg;
+  final double frontRightDeg;
+  final double rearLeftDeg;
+  final double rearRightDeg;
+  final bool isSteering;
+
+  const _SteerCompassQuadGlance({
+    required this.mode,
+    required this.frontLeftDeg,
+    required this.frontRightDeg,
+    required this.rearLeftDeg,
+    required this.rearRightDeg,
+    required this.isSteering,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+
+    final bool road = mode.toLowerCase() == 'road';
+    final double hardLimit = road ? 45.0 : 90.0; // visual + safety band
+    final String subtitle = road
+        ? '±45° (front axle view)'
+        : '0 / ±90° (4-wheel servo view)';
+
+    double clamp(double v) => v.clamp(-hardLimit, hardLimit).toDouble();
+
+    final double fl = clamp(frontLeftDeg);
+    final double fr = clamp(frontRightDeg);
+    final double rl = clamp(rearLeftDeg);
+    final double rr = clamp(rearRightDeg);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _SectionHeader(
+          icon: Icons.explore, // compass icon
+          title: 'Steering (${mode == 'Road' ? 'Road' : 'Field'})',
+          trailing: isSteering
+              ? Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: scheme.tertiaryContainer,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text('Steering…', style: TextStyle(color: scheme.onTertiaryContainer)),
+                )
+              : null,
+        ),
+        const SizedBox(height: 8),
+
+        // Small subtitle
+        Center(
+          child: Text(
+            subtitle,
+            style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+          ),
+        ),
+        const SizedBox(height: 10),
+
+        // 2×2 grid of dials: FL / FR / RL / RR
+        Row(
+          children: [
+            Expanded(
+              child: _MiniSteerDial(
+                label: 'FL',
+                angleDeg: fl,
+                limitDeg: hardLimit,
+                scheme: scheme,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: _MiniSteerDial(
+                label: 'FR',
+                angleDeg: fr,
+                limitDeg: hardLimit,
+                scheme: scheme,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: _MiniSteerDial(
+                label: 'RL',
+                angleDeg: rl,
+                limitDeg: hardLimit,
+                scheme: scheme,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: _MiniSteerDial(
+                label: 'RR',
+                angleDeg: rr,
+                limitDeg: hardLimit,
+                scheme: scheme,
+              ),
+            ),
+          ],
+        ),
+
+        const SizedBox(height: 8),
+        Text(
+          road
+              ? 'Front-axle steering. Commands clamped to ±45° in Road mode.'
+              : 'Four-wheel steer. Watch for any servo that lags or sticks vs. the others.',
+          style: const TextStyle(fontSize: 12),
+        ),
+      ],
+    );
+  }
+}
+
+class _MiniSteerDial extends StatelessWidget {
+  final String label;
+  final double angleDeg;
+  final double limitDeg;
+  final ColorScheme scheme;
+
+  const _MiniSteerDial({
+    required this.label,
+    required this.angleDeg,
+    required this.limitDeg,
+    required this.scheme,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: scheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 4),
+        AspectRatio(
+          aspectRatio: 1,
+          child: CustomPaint(
+            painter: _SteerDialPainter(
+              limitDeg: limitDeg,
+              frontDeg: angleDeg,
+              rearDeg: null,
+              showRear: false,
+              scheme: scheme,
+            ),
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '${angleDeg.toStringAsFixed(0)}°',
+          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+        ),
+      ],
+    );
+  }
+}
+
+// 🔁 Original single Steering Compass (kept for reuse if needed)
 // Draws a circular dial with tick marks and one (front) or two (rear) needles.
 // Mode affects the limit arcs and header text.
 class _SteerCompassGlance extends StatelessWidget {
@@ -535,7 +724,7 @@ class _TeamImagePanel extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
 
     // Use provided image or fall back to bundled asset.
-    final ImageProvider img = image ?? const AssetImage('assets/team.png');
+    final ImageProvider img = image ?? const AssetImage('assets/teams.png');
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(12),

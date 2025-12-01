@@ -244,11 +244,11 @@ class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMix
   // ---- High-level action handler (from InputRouter) ----
   void _onAction(AppAction a) {
     switch (a) {
-      // Safety / global (keep toast)
+      // Safety / global (toast removed for E-STOP)
       case AppAction.estopToggle:
         toggleEstop();
-        _showSnack(eStop ? 'E-STOP engaged' : 'E-STOP released');
         break;
+
       case AppAction.modeToggle:
         toggleMode();
         _showSnack('Mode: $mode');
@@ -372,7 +372,7 @@ class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMix
     );
     if (ok == true) {
       setState(() => eStop = false);
-      _showSnack('E-STOP cleared');
+      // toast removed per request
     }
   }
 
@@ -389,9 +389,17 @@ class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMix
 
   @override
   Widget build(BuildContext context) {
+    // ---- Steering calculations ----
     final double steerRange = (mode == 'Road') ? 45.0 : 90.0;
     final double frontSteerDeg = axisLY * steerRange;
     final double? rearSteerDeg = (mode == 'Field') ? -(axisLY * 90.0) : null;
+
+    // For now, mirror joystick-based steering to all 4 wheels.
+    // Later you can replace these with real per-servo telemetry values.
+    final double frontLeftSteerDeg  = frontSteerDeg;
+    final double frontRightSteerDeg = frontSteerDeg;
+    final double rearLeftSteerDeg   = rearSteerDeg ?? frontSteerDeg;
+    final double rearRightSteerDeg  = rearSteerDeg ?? frontSteerDeg;
 
     return Focus(
       focusNode: _focusNode,
@@ -441,6 +449,12 @@ class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMix
                           isSteering: false,
                           teamImage: null,
                           imageCaption: 'Team — Field test day',
+
+                          // 🔁 new per-wheel steering inputs (currently mirrored)
+                          frontLeftSteerDeg: frontLeftSteerDeg,
+                          frontRightSteerDeg: frontRightSteerDeg,
+                          rearLeftSteerDeg: rearLeftSteerDeg,
+                          rearRightSteerDeg: rearRightSteerDeg,
                         )),
                         const SizedBox(height: 16),
                         _card(RightBody(
@@ -489,6 +503,12 @@ class _HomeShellState extends State<HomeShell> with SingleTickerProviderStateMix
                             isSteering: false,
                             teamImage: null,
                             imageCaption: 'Team — Field test day',
+
+                            // 🔁 new per-wheel steering inputs (currently mirrored)
+                            frontLeftSteerDeg: frontLeftSteerDeg,
+                            frontRightSteerDeg: frontRightSteerDeg,
+                            rearLeftSteerDeg: rearLeftSteerDeg,
+                            rearRightSteerDeg: rearRightSteerDeg,
                           )),
                         ),
                         const SizedBox(width: 16),

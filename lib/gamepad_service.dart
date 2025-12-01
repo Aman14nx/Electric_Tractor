@@ -3,6 +3,12 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:gamepads/gamepads.dart';
 
+/// What style of controller we want to show in the UI.
+/// - psLike   => PS icons (×, ○, □, △)
+/// - xboxLike => Xbox labels (A, B, X, Y)
+/// - auto     => try to detect from controller name
+enum ControllerFlavor { auto, psLike, xboxLike }
+
 class GamepadService {
   GamepadService._();
   static final GamepadService instance = GamepadService._();
@@ -13,15 +19,18 @@ class GamepadService {
   final ValueNotifier<DateTime> lastEventAt  =
       ValueNotifier<DateTime>(DateTime.fromMillisecondsSinceEpoch(0));
 
+  /// Current controller flavor (PS-like vs Xbox/Logitech-like).
+  /// DEFAULT: Xbox/Logitech, since our main joystick is Logitech F310.
+  final ValueNotifier<ControllerFlavor> controllerFlavor =
+      ValueNotifier<ControllerFlavor>(ControllerFlavor.xboxLike);
+
   // Raw sticks ([-1..+1])
   final ValueNotifier<double> leftX  = ValueNotifier<double>(0.0);
   final ValueNotifier<double> leftY  = ValueNotifier<double>(0.0);
   final ValueNotifier<double> rightX = ValueNotifier<double>(0.0);
   final ValueNotifier<double> rightY = ValueNotifier<double>(0.0);
 
-  // Processed controls for your app:
-  // steer  = processed LEFT_X  ([-1..+1], left is negative)
-  // throttle = processed LEFT_Y ([0..1], up/forward positive)
+  // Processed controls for your app
   final ValueNotifier<double> steer    = ValueNotifier<double>(0.0);
   final ValueNotifier<double> throttle = ValueNotifier<double>(0.0);
 
@@ -32,7 +41,7 @@ class GamepadService {
   // ===== Canonical presses stream (buttons only) =====
   final _pressCtrl = StreamController<String>.broadcast();
   Stream<String> get canonicalPresses => _pressCtrl.stream;
-  Stream<String?> get lastPressedStream => _pressCtrl.stream;
+  Stream<String> get lastPressedStream => _pressCtrl.stream;
 
   // ===== Internals =====
   StreamSubscription<GamepadEvent>? _sub;
@@ -49,11 +58,11 @@ class GamepadService {
   // Buttons/trigger edges
   static const double _pressThreshold   = 0.58;
   static const double _releaseThreshold = 0.40;
-  static const Duration _minUiInterval  = Duration(milliseconds: 120);
+  static const Duration _minUiInterval  = Duration(milliseconds: 40);
 
   // Stick shaping
-  double deadzone = 0.12;    // ignore tiny jitter
-  double expo     = 0.35;    // 0 = linear, 0.3~0.5 = finer near center
+  double deadzone = 0.12; // ignore tiny jitter
+  double expo     = 0.35; // 0 = linear, 0.3~0.5 = finer near center
 
   // Axis invert flags (tweak if your directions feel reversed)
   bool invertLeftY  = true;   // many drivers report up as negative
@@ -64,6 +73,9 @@ class GamepadService {
   Future<void> start() async {
     if (_started || _starting) return;
     _starting = true;
+    if (kDebugMode) {
+      print('[GamepadService] start() called');
+    }
     await _listenSafely();
     _startWatchdog();
     _starting = false;
@@ -77,25 +89,36 @@ class GamepadService {
         (event) {
           lastEventAt.value = DateTime.now();
 
+          if (kDebugMode) {
+            print('[GamepadService] Event: '
+                'id=${event.gamepadId}, key=${event.key}, '
+                'type=${event.type}, value=${event.value}');
+          }
+
           // set name on first event
           if (connectedName.value == null || connectedName.value!.isEmpty) {
             Gamepads.list().then((pads) {
               if (pads.isNotEmpty && pads.first.name.isNotEmpty) {
                 connectedName.value = pads.first.name;
+                _updateFlavorFromName(pads.first.name);
               } else {
-                connectedName.value = 'Controller ${event.gamepadId}';
+                final fallback = 'Controller ${event.gamepadId}';
+                connectedName.value = fallback;
+                _updateFlavorFromName(fallback);
               }
             }).catchError((_) {
-              connectedName.value = 'Controller ${event.gamepadId}';
+              final fallback = 'Controller ${event.gamepadId}';
+              connectedName.value = fallback;
+              _updateFlavorFromName(fallback);
             });
           }
 
-          final rawKey  = (event.key ?? '').trim();
-          final typeStr = event.type.toString().toLowerCase();
-          final vRaw    = (event.value ?? 0.0);
+          final rawKey   = (event.key ?? '').trim();
+          final rawUpper = rawKey.toUpperCase().replaceAll(' ', '').replaceAll('-', '_');
+          final typeStr  = event.type.toString().toLowerCase();
+          final vRaw     = (event.value ?? 0.0);
 
           // ---- HANDLE POV/HAT EVEN IF IT ARRIVES AS BUTTON/KEY ----
-          final rawUpper = rawKey.toUpperCase().replaceAll(' ', '').replaceAll('-', '_');
           if (rawUpper == 'POV' || rawUpper.startsWith('POV_') || rawUpper == 'HAT_SWITCH') {
             _handlePov(vRaw is num ? vRaw.toDouble() : -1.0);
             return;
@@ -106,17 +129,18 @@ class GamepadService {
                              typeStr.contains('stick') ||
                              typeStr.contains('pov')  ||
                              typeStr.contains('hat');
+
           if (isAxisLike) {
-            final axisKey = _normalizeAxis(rawKey);
-            final double vAxis = (vRaw is num ? vRaw.toDouble() : 0.0).clamp(-1.0, 1.0);
+            final axisKey = _normalizeAxis(rawUpper);
+            final double vAxis = _normalizeAxisRange(vRaw); // [-1..+1]
 
             switch (axisKey) {
-              // LEFT stick (we’ll *display* as “L”)
+              // LEFT stick (HUD flashes "L")
               case 'LEFT_X': {
                 double v = vAxis; if (invertLeftX) v = -v;
                 leftX.value = v;
-                _updateProcessed();            // refresh steer/throttle
-                _maybeFlashStick('L');         // HUD label "L"
+                _updateProcessed();
+                _maybeFlashStick('L');
                 break;
               }
               case 'LEFT_Y': {
@@ -127,7 +151,7 @@ class GamepadService {
                 break;
               }
 
-              // RIGHT stick (display as “R”)
+              // RIGHT stick (HUD flashes "R")
               case 'RIGHT_X': {
                 double v = vAxis; if (invertRightX) v = -v;
                 rightX.value = v;
@@ -183,20 +207,20 @@ class GamepadService {
               case 'HAT_X': _handleHatXY(dx: vAxis, dy: null); break;
               case 'HAT_Y': _handleHatXY(dx: null, dy: vAxis); break;
 
-              // D-Pad via POV (angle/fraction/hundredths/index 0..3)
+              // D-Pad via POV (kept for completeness)
               case 'POV': _handlePov(vRaw is num ? vRaw.toDouble() : -1.0); break;
             }
             return;
           }
 
           // ---------- BUTTON / KEY ----------
-          final key = _normalizeKey(rawKey);
+          final key = _normalizeKey(rawUpper);
           final isButtonLike  = typeStr.contains('button') || typeStr.contains('key');
           final isTriggerLike = _looksLikeTrigger(key);
 
           if (!isButtonLike && !isTriggerLike) return;
 
-          final v = (vRaw is num ? vRaw.toDouble() : 0.0).clamp(0.0, 1.0);
+          final v = _toUnitIntervalRaw(vRaw); // robust 0..1 normalization
 
           final wasDown = _isDown[key] ?? false;
           bool nowDown;
@@ -218,6 +242,9 @@ class GamepadService {
           }
         },
         onError: (err, st) async {
+          if (kDebugMode) {
+            print('[GamepadService] ERROR: $err');
+          }
           await _sub?.cancel();
           _sub = null;
           _backoff *= 2;
@@ -227,7 +254,10 @@ class GamepadService {
         cancelOnError: false,
       );
       _backoff = const Duration(milliseconds: 400);
-    } catch (_) {
+    } catch (e) {
+      if (kDebugMode) {
+        print('[GamepadService] listen failed: $e');
+      }
       Future.delayed(_backoff, _listenSafely);
     }
   }
@@ -240,9 +270,14 @@ class GamepadService {
         if (pads.isNotEmpty) {
           final name = pads.first.name;
           if (name.isNotEmpty) {
-            if (connectedName.value != name) connectedName.value = name;
+            if (connectedName.value != name) {
+              connectedName.value = name;
+              _updateFlavorFromName(name);
+            }
           } else if (connectedName.value == null || connectedName.value!.isEmpty) {
-            connectedName.value = 'Controller ${pads.first.id}';
+            final fallback = 'Controller ${pads.first.id}';
+            connectedName.value = fallback;
+            _updateFlavorFromName(fallback);
           }
         } else {
           if (connectedName.value != null) connectedName.value = null;
@@ -251,11 +286,47 @@ class GamepadService {
     });
   }
 
+  /// Infer controller flavor (PS-like vs Xbox/Logitech) from the name.
+  /// PS devices force psLike; everything else stays xboxLike by default.
+  void _updateFlavorFromName(String name) {
+    final lower = name.toLowerCase();
+
+    // If UI already forced a specific flavor, don't override.
+    if (controllerFlavor.value != ControllerFlavor.auto &&
+        controllerFlavor.value != ControllerFlavor.xboxLike) {
+      return;
+    }
+
+    if (lower.contains('dualshock') ||
+        lower.contains('dual sense') ||
+        lower.contains('dualsense') ||
+        lower.contains('ps4') ||
+        lower.contains('ps5') ||
+        lower.contains('playstation')) {
+      controllerFlavor.value = ControllerFlavor.psLike;
+    } else {
+      // Default everything else (including Logitech F310, Xbox) to xboxLike
+      controllerFlavor.value = ControllerFlavor.xboxLike;
+    }
+
+    if (kDebugMode) {
+      print('[GamepadService] flavor -> ${controllerFlavor.value} for name="$name"');
+    }
+  }
+
+  /// Optional: allow UI to manually force the flavor
+  void setControllerFlavor(ControllerFlavor flavor) {
+    controllerFlavor.value = flavor;
+    if (kDebugMode) {
+      print('[GamepadService] flavor manually set to $flavor');
+    }
+  }
+
   void _emitPress(String canonicalKey) {
     _pressCtrl.add(canonicalKey);
-    final label = _mapToPs5(canonicalKey);
+    final label = _mapToLabel(canonicalKey);
     lastPressed.value = label;
-    Future.delayed(const Duration(milliseconds: 300), () {
+    Future.delayed(const Duration(milliseconds: 200), () {
       if (lastPressed.value == label) lastPressed.value = null;
     });
   }
@@ -265,12 +336,11 @@ class GamepadService {
     final now = DateTime.now();
     if (now.difference(_lastUiEmit) < _minUiInterval) return;
 
-    // Check movement magnitude vs deadzone
-    double magL = (leftX.value * leftX.value + leftY.value * leftY.value).sqrt();
-    double magR = (rightX.value * rightX.value + rightY.value * rightY.value).sqrt();
+    final magL = (leftX.value * leftX.value + leftY.value * leftY.value).sqrt();
+    final magR = (rightX.value * rightX.value + rightY.value * rightY.value).sqrt();
     final dz = deadzone + 0.02;
 
-    bool shouldFlash =
+    final shouldFlash =
         (which == 'L' && magL > dz) ||
         (which == 'R' && magR > dz);
 
@@ -298,8 +368,8 @@ class GamepadService {
 
   // ------------------ NORMALIZATION ------------------
 
-  String _normalizeKey(String raw) {
-    var s = raw.toUpperCase().replaceAll(' ', '').replaceAll('-', '_');
+  String _normalizeKey(String up) {
+    var s = up; // already uppercased & cleaned
 
     // Face aliases
     if (s == 'BUTTONSOUTH' || s == 'BUTTON_SOUTH') s = 'X';
@@ -307,13 +377,13 @@ class GamepadService {
     if (s == 'BUTTONWEST'  || s == 'BUTTON_WEST')  s = 'SQUARE';
     if (s == 'BUTTONNORTH' || s == 'BUTTON_NORTH') s = 'TRIANGLE';
 
-    // Xbox -> PS
+    // Xbox / Logitech F310 (XInput) -> PS-style canonical
     if (s == 'A') s = 'X';
     if (s == 'B') s = 'CIRCLE';
     if (s == 'X') s = 'SQUARE';
     if (s == 'Y') s = 'TRIANGLE';
 
-    // Numbered buttons 0..15
+    // Numbered buttons 0..15 (common on DirectInput controllers, incl. F310 in D mode)
     if (s.startsWith('BUTTON')) {
       final digits = RegExp(r'(\d+)').allMatches(s).map((m) => m.group(1)).toList();
       if (digits.isNotEmpty) {
@@ -372,14 +442,13 @@ class GamepadService {
 
   /// Normalize axes: sticks, triggers (separate or merged), D-Pad (HAT/POV),
   /// and vendor axes like DWXPOS/DWYPOS/DWZPOS.
-  String _normalizeAxis(String raw) {
-    var s = raw.toUpperCase().replaceAll(' ', '').replaceAll('-', '_');
+  String _normalizeAxis(String up) {
+    var s = up;
 
-    // --- Vendor-specific stick axes (your driver) ---
-    // Map to LEFT/RIGHT stick channels (we label them “L” / “R” in HUD)
+    // Vendor-specific stick axes
     if (s == 'DWXPOS' || s == 'DW_X_POS') return 'LEFT_X';
     if (s == 'DWYPOS' || s == 'DW_Y_POS') return 'LEFT_Y';
-    if (s == 'DWZPOS' || s == 'DW_Z_POS') return 'RIGHT_X';   // your driver only showed Z; if you see DWWPOS use RIGHT_Y
+    if (s == 'DWZPOS' || s == 'DW_Z_POS') return 'RIGHT_X';
     if (s == 'DWWPOS' || s == 'DW_W_POS') return 'RIGHT_Y';
 
     // Broad HAT/POV
@@ -415,9 +484,72 @@ class GamepadService {
     return 'LEFT_X';
   }
 
+  // Map various raw ranges to [-1..+1] for axes
+  double _normalizeAxisRange(Object? raw) {
+    if (raw is num) {
+      final v = raw.toDouble();
+      if (v >= -1.0 && v <= 1.0) return v;                         // already normalized
+      if (v >= 0.0 && v <= 65535.0) return (v / 32767.5) - 1.0;    // 0..65535
+      if (v >= 0.0 && v <= 255.0)   return (v / 127.5) - 1.0;      // 0..255
+      if (v >= -32768.0 && v <= 32767.0) return v / 32767.0;       // signed 16-bit
+      return v.clamp(-1.0, 1.0);
+    }
+    return 0.0;
+  }
+
+  // Map normalized axis [-1..+1] (or 0..1) to clean [0..1] for triggers
+  double _toUnitInterval(double vAxis) {
+    if (vAxis >= 0.0 && vAxis <= 1.0) return vAxis;
+    if (vAxis < 0) return ((vAxis + 1.0) / 2.0).clamp(0.0, 1.0);
+    return vAxis.clamp(0.0, 1.0);
+  }
+
+  // Map any raw number (buttons) to [0..1]
+  double _toUnitIntervalRaw(Object? raw) {
+    if (raw is num) {
+      final v = raw.toDouble();
+      if (v >= 0.0 && v <= 1.0) return v;
+      if (v >= 0.0 && v <= 65535.0) return (v / 65535.0).clamp(0.0, 1.0);
+      if (v >= 0.0 && v <= 255.0) return (v / 255.0).clamp(0.0, 1.0);
+      if (v >= -32768.0 && v <= 32767.0) return ((v + 32768.0) / 65535.0).clamp(0.0, 1.0);
+      return v.clamp(0.0, 1.0);
+    }
+    return 0.0;
+  }
+
+  // Identify triggers among canonical keys
   bool _looksLikeTrigger(String normKey) => normKey == 'L2' || normKey == 'R2';
 
-  String _mapToPs5(String normKey) {
+  /// Map canonical key (X/CIRCLE/...) to a nice label for the HUD,
+  /// based on the current [controllerFlavor].
+  String _mapToLabel(String normKey) {
+    final flavor = controllerFlavor.value;
+
+    if (flavor == ControllerFlavor.xboxLike) {
+      // Logitech F310 / Xbox style labels
+      switch (normKey) {
+        case 'X':        return 'A';
+        case 'CIRCLE':   return 'B';
+        case 'SQUARE':   return 'X';
+        case 'TRIANGLE': return 'Y';
+        case 'L1':       return 'LB';
+        case 'R1':       return 'RB';
+        case 'L2':       return 'LT';
+        case 'R2':       return 'RT';
+        case 'L3':       return 'LS';
+        case 'R3':       return 'RS';
+        case 'DPAD_UP':   return 'D-Pad Up';
+        case 'DPAD_DOWN': return 'D-Pad Down';
+        case 'DPAD_LEFT': return 'D-Pad Left';
+        case 'DPAD_RIGHT':return 'D-Pad Right';
+        case 'SHARE':    return 'Back';
+        case 'OPTIONS':  return 'Start';
+        case 'PS':       return 'Guide';
+        default:         return normKey;
+      }
+    }
+
+    // Default: PS5-style icons (keeps your original behavior)
     switch (normKey) {
       case 'X':         return '× (Cross)';
       case 'CIRCLE':    return '○ (Circle)';
@@ -433,35 +565,28 @@ class GamepadService {
       case 'DPAD_DOWN': return 'D-Pad Down';
       case 'DPAD_LEFT': return 'D-Pad Left';
       case 'DPAD_RIGHT':return 'D-Pad Right';
+      case 'SHARE':     return 'Share';
+      case 'OPTIONS':   return 'Options';
+      case 'PS':        return 'PS';
       default:          return normKey;
     }
   }
 
   // ===== Processing helpers =====
 
-  // Convert raw stick values into steer/throttle with deadzone + expo.
   void _updateProcessed() {
-    // Steer from LEFT_X ([-1..+1])
     final sx = _shape(leftX.value, deadzone: deadzone, expo: expo);
     steer.value = sx;
 
-    // Throttle from LEFT_Y ([0..1]) — forward only; negative becomes 0
-    // If you want bidirectional speed, map like steer and keep sign.
     final ty = _shape(leftY.value, deadzone: deadzone, expo: expo);
     throttle.value = ty.clamp(0.0, 1.0);
   }
 
-  // Deadzone + exponential curve.
-  // Returns shaped value in [-1..+1].
   double _shape(double v, {required double deadzone, required double expo}) {
     double s = v;
-    // apply deadzone
-    if (s.abs() < deadzone) return 0.0;
-    // rescale to full range after removing deadzone
-    s = (s.abs() - deadzone) / (1.0 - deadzone) * s.sign;
-    // exponential response (softer near center, stronger near edges)
-    // expo in [0..1): 0=linear, 0.3..0.5 nice for driving
-    final shaped = (1 - expo) * s + expo * s * s * s;
+    if (s.abs() < deadzone) return 0.0;                       // deadzone
+    s = (s.abs() - deadzone) / (1.0 - deadzone) * s.sign;     // rescale
+    final shaped = (1 - expo) * s + expo * s * s * s;         // expo
     return shaped.clamp(-1.0, 1.0);
   }
 
@@ -539,11 +664,6 @@ class GamepadService {
     _emitEdge('DPAD_DOWN',  down);
     _emitEdge('DPAD_LEFT',  left);
     _emitEdge('DPAD_RIGHT', right);
-  }
-
-  double _toUnitInterval(double vAxis) {
-    if (vAxis < 0) return ((vAxis + 1.0) / 2.0).clamp(0.0, 1.0);
-    return vAxis.clamp(0.0, 1.0);
   }
 
   Future<void> dispose() async {

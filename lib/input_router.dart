@@ -27,8 +27,6 @@ class InputRouter {
   ValueListenable<Box>? _boxListenable;
   VoidCallback? _storeListener;
   VoidCallback? _pressedListener;
-  StreamSubscription<String>? _canonicalPressSub; // NEW: subscribe to canonical presses
-
   bool _started = false;
 
   Future<void> start() async {
@@ -38,16 +36,7 @@ class InputRouter {
     // Initial load of bindings.
     _refreshBindingsFromStore();
 
-    // (A) Primary path: listen to canonical presses emitted by GamepadService.
-    _canonicalPressSub = GamepadService.instance.canonicalPresses.listen(
-      (canonical) => _handleRawButton(canonical),
-      onError: (e, st) {
-        // ignore: avoid_print
-        print('[InputRouter] canonicalPresses error: $e');
-      },
-    );
-
-    // (B) Back-compat fallback: listen to UI labels if something still uses lastPressed.
+    // Listen to UI labels from GamepadService.lastPressed (works with your current structure).
     _pressedListener = () {
       final label = GamepadService.instance.lastPressed.value;
       if (label == null) return;
@@ -57,7 +46,7 @@ class InputRouter {
     };
     GamepadService.instance.lastPressed.addListener(_pressedListener!);
 
-    // (C) Watch mapping changes in Hive (via ControllerStore.listenable).
+    // Watch mapping changes in Hive (via ControllerStore.listenable).
     _boxListenable = ControllerStore.instance.listenable(keys: const ['mapping']);
     _storeListener = _refreshBindingsFromStore;
     _boxListenable!.addListener(_storeListener!);
@@ -69,17 +58,10 @@ class InputRouter {
       _pressedListener = null;
     }
 
-    if (_canonicalPressSub != null) {
-      await _canonicalPressSub!.cancel();
-      _canonicalPressSub = null;
-    }
-
     if (_boxListenable != null && _storeListener != null) {
       try {
         _boxListenable!.removeListener(_storeListener!);
-      } catch (_) {
-        // ignore if already detached
-      }
+      } catch (_) {}
       _boxListenable = null;
       _storeListener = null;
     }
@@ -110,7 +92,7 @@ class InputRouter {
 
   /// Convert PS-style label (e.g., '× (Cross)', '○ (Circle)', 'D-Pad ↑')
   /// into our canonical key ('X', 'CIRCLE', 'DPAD_UP', ...).
-  /// This is a fallback; primary input comes from canonicalPresses.
+  /// This path uses the HUD label and keeps your existing structure.
   String? _canonicalFromUiLabel(String label) {
     final up = label
         .replaceAll('—', '-') // normalize dashes
