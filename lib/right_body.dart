@@ -1,14 +1,16 @@
-// lib/right_body.dart
+// lib/right_body.dart ✅ FULL REVISED (FIX: no infinite-height constraints in scroll context)
 import 'dart:math';
 import 'package:flutter/material.dart';
+
+// ✅ keep ONLY ONE of these, and this is the right one since both files are in lib/
 import 'controller_setup.dart';
 
 class RightBody extends StatelessWidget {
   // Telemetry & UI
   final double speedMph;
   final int rpm;
-  final double linkQuality;   // 0..1
-  final double batteryPct;    // 0..1
+  final double linkQuality; // 0..1
+  final double batteryPct; // 0..1
   final bool eStop;
   final String mode;
 
@@ -42,7 +44,7 @@ class RightBody extends StatelessWidget {
     required this.batteryPct,
     required this.eStop,
     required this.mode,
-    required this.presets,               // <-- List<double>
+    required this.presets, // <-- List<double>
     required this.selectedPresetIdx,
     required this.frontCam,
     required this.jsConnected,
@@ -82,6 +84,7 @@ class RightBody extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 12),
+
               // Controls
               SizedBox(
                 height: max(220, c.maxHeight * 0.32),
@@ -100,6 +103,7 @@ class RightBody extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 12),
+
               // Controller status
               SizedBox(
                 height: max(180, c.maxHeight * 0.26),
@@ -133,6 +137,7 @@ class RightBody extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 12),
+
             // Controls
             Expanded(
               flex: 8,
@@ -151,6 +156,7 @@ class RightBody extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 12),
+
             // Controller status
             Expanded(
               flex: 6,
@@ -176,7 +182,7 @@ class RightBody extends StatelessWidget {
 class _ControlsTile extends StatelessWidget {
   final String mode;
   final double linkQuality; // 0..1
-  final double batteryPct;  // 0..1
+  final double batteryPct; // 0..1
   final bool eStop;
 
   // NOTE: now doubles
@@ -203,13 +209,14 @@ class _ControlsTile extends StatelessWidget {
     required this.onDrop,
   });
 
-  String _fmt(double v) => (v % 1 == 0) ? v.toStringAsFixed(0) : v.toStringAsFixed(1);
+  String _fmt(double v) =>
+      (v % 1 == 0) ? v.toStringAsFixed(0) : v.toStringAsFixed(1);
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final double currentTarget = presets[selectedPresetIdx];
-    final double step = currentTarget < 3.0 ? 0.5 : 1.0; // label matches your stepping rule
+    final double step = currentTarget < 3.0 ? 0.5 : 1.0; // matches stepping rule
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -218,9 +225,9 @@ class _ControlsTile extends StatelessWidget {
           children: [
             Icon(Icons.tune, size: 24, color: scheme.primary),
             const SizedBox(width: 8),
-            const Text('Controls', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+            const Text('Controls',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
             const Spacer(),
-            // small glance: link + battery
             Row(
               children: [
                 const Icon(Icons.settings_input_antenna, size: 18),
@@ -235,6 +242,7 @@ class _ControlsTile extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 12),
+
         Row(
           children: [
             Expanded(
@@ -255,11 +263,12 @@ class _ControlsTile extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 12),
+
         Row(
           children: [
             Expanded(
               child: OutlinedButton.icon(
-                onPressed: () {},
+                onPressed: () {}, // keep as-is (mode toggle lives in top nav in your app)
                 icon: const Icon(Icons.swap_horiz),
                 label: Text('Mode: $mode'),
               ),
@@ -269,12 +278,14 @@ class _ControlsTile extends StatelessWidget {
               child: OutlinedButton.icon(
                 onPressed: onNextPreset,
                 icon: const Icon(Icons.speed),
-                label: Text('Next Preset (${_fmt(presets[selectedPresetIdx])} mph)'),
+                label: Text(
+                    'Next Preset (${_fmt(presets[selectedPresetIdx])} mph)'),
               ),
             ),
           ],
         ),
         const SizedBox(height: 12),
+
         FilledButton.tonalIcon(
           onPressed: onToggleEstop,
           icon: const Icon(Icons.emergency),
@@ -285,7 +296,7 @@ class _ControlsTile extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 16),
-        // Boost/Drop (mock)
+
         Row(
           children: [
             Expanded(
@@ -347,7 +358,6 @@ class _QuickControllerStatusState extends State<_QuickControllerStatus> {
   @override
   void didUpdateWidget(covariant _QuickControllerStatus oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // If parent flipped connection externally, reflect it here.
     if (oldWidget.initialConnected != widget.initialConnected) {
       _localConnected = widget.initialConnected;
     }
@@ -357,127 +367,156 @@ class _QuickControllerStatusState extends State<_QuickControllerStatus> {
   Widget build(BuildContext context) {
     final connectedColor = _localConnected ? Colors.green : Colors.red;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Icon(Icons.videogame_asset, color: Theme.of(context).colorScheme.primary),
-            const SizedBox(width: 8),
-            const Text('Controller',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-            const Spacer(),
-            Icon(_localConnected ? Icons.check_circle : Icons.cancel, color: connectedColor),
-            const SizedBox(width: 6),
-            Text(_localConnected ? 'Connected (PS5)' : 'Not connected'),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(child: _stickBar('LX', widget.axisLX)),
-            const SizedBox(width: 8),
-            Expanded(child: _stickBar('LY', widget.axisLY)),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(child: _stickBar('RX', widget.axisRX)),
-            const SizedBox(width: 8),
-            Expanded(child: _stickBar('RY', widget.axisRY)),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Text('Last button: ${widget.lastButton}'),
-        const SizedBox(height: 8),
-
-if (_mapping.isNotEmpty) ...[
-  const SizedBox(height: 4),
-  // Make the chips scrollable so they never overflow
-  ConstrainedBox(
-    constraints: const BoxConstraints(maxHeight: 140), // tweak height if you want
-    child: SingleChildScrollView(
-      child: Wrap(
-        spacing: 6,
-        runSpacing: 6,
-        children: _mapping.entries.map((e) {
-          return Chip(
-            label: Text('${e.key} → ${e.value}'),
-            visualDensity: VisualDensity.compact,
-          );
-        }).toList(),
-      ),
-    ),
-  ),
-  const SizedBox(height: 4),
-],
-
-
-        Align(
-          alignment: Alignment.centerRight,
-          child: OutlinedButton.icon(
-            icon: const Icon(Icons.tune),
-            label: const Text('Configure'),
-            onPressed: () async {
-              final result = await showModalBottomSheet(
-                context: context,
-                isScrollControlled: true,
-                useSafeArea: true,
-                shape: const RoundedRectangleBorder(
-                  borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
-                ),
-                builder: (ctx) => const ControllerSetupSheet(),
-              );
-
-              if (!mounted) return;
-              if (result == null) return;
-
-              bool connected = _localConnected;
-              Map<String, String> mapping = _mapping;
-
-              try {
-                if (result is Map) {
-                  // Expecting: { 'connected': bool, 'mapping': Map<String,String> }
-                  connected = (result['connected'] as bool?) ?? _localConnected;
-                  final m = result['mapping'];
-                  if (m is Map) {
-                    mapping = m.map((k, v) => MapEntry(k.toString(), v.toString()));
-                  }
-                } else {
-                  // Duck-typing for a class with .connected and .mapping
-                  final c = (result as dynamic).connected;
-                  final m = (result as dynamic).mapping;
-                  if (c is bool) connected = c;
-                  if (m is Map<String, String>) mapping = m;
-                }
-              } catch (_) {
-                // ignore parse errors, keep previous
-              }
-
-              setState(() {
-                _localConnected = connected;
-                _mapping = mapping;
-              });
-
-              // propagate upward if provided (keeps nav dot & HomeShell in sync)
-              widget.onSetConnected?.call(connected);
-
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(
-                    connected
-                       ? 'Controller settings saved.'
-
-                        : 'Controller disconnected.',
-                  ),
-                  duration: const Duration(seconds: 2),
-                ),
-              );
-            },
+    // ✅ This panel must be safe inside ListView/Sliver (infinite height constraints)
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final children = <Widget>[
+          Row(
+            children: [
+              Icon(Icons.videogame_asset,
+                  color: Theme.of(context).colorScheme.primary),
+              const SizedBox(width: 8),
+              const Text(
+                'Controller',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+              ),
+              const Spacer(),
+              Icon(_localConnected ? Icons.check_circle : Icons.cancel,
+                  color: connectedColor),
+              const SizedBox(width: 6),
+              Text(_localConnected ? 'Connected (PS5)' : 'Not connected'),
+            ],
           ),
-        ),
-      ],
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(child: _stickBar('LX', widget.axisLX)),
+              const SizedBox(width: 8),
+              Expanded(child: _stickBar('LY', widget.axisLY)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(child: _stickBar('RX', widget.axisRX)),
+              const SizedBox(width: 8),
+              Expanded(child: _stickBar('RY', widget.axisRY)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text('Last button: ${widget.lastButton}'),
+          const SizedBox(height: 8),
+        ];
+
+        if (_mapping.isNotEmpty) {
+          children.addAll([
+            const SizedBox(height: 4),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 140),
+              child: SingleChildScrollView(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: _mapping.entries.map((e) {
+                    return Chip(
+                      label: Text('${e.key} → ${e.value}'),
+                      visualDensity: VisualDensity.compact,
+                    );
+                  }).toList(),
+                ),
+              ),
+            ),
+            const SizedBox(height: 4),
+          ]);
+        }
+
+        children.add(
+          Align(
+            alignment: Alignment.centerRight,
+            child: OutlinedButton.icon(
+              icon: const Icon(Icons.tune),
+              label: const Text('Configure'),
+              onPressed: () async {
+                final result = await showModalBottomSheet(
+                  context: context,
+                  isScrollControlled: true,
+                  useSafeArea: true,
+                  shape: const RoundedRectangleBorder(
+                    borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+                  ),
+                  builder: (ctx) => const ControllerSetupSheet(),
+                );
+
+                if (!mounted) return;
+                if (result == null) return;
+
+                bool connected = _localConnected;
+                Map<String, String> mapping = _mapping;
+
+                try {
+                  if (result is Map) {
+                    connected = (result['connected'] as bool?) ?? _localConnected;
+                    final m = result['mapping'];
+                    if (m is Map) {
+                      mapping = m.map((k, v) =>
+                          MapEntry(k.toString(), v.toString()));
+                    }
+                  } else {
+                    final c = (result as dynamic).connected;
+                    final m = (result as dynamic).mapping;
+                    if (c is bool) connected = c;
+                    if (m is Map<String, String>) mapping = m;
+                    if (m is Map) {
+                      mapping = m.map((k, v) =>
+                          MapEntry(k.toString(), v.toString()));
+                    }
+                  }
+                } catch (_) {
+                  // ignore parse errors, keep previous
+                }
+
+                setState(() {
+                  _localConnected = connected;
+                  _mapping = mapping;
+                });
+
+                widget.onSetConnected?.call(connected);
+
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      connected
+                          ? 'Controller settings saved.'
+                          : 'Controller disconnected.',
+                    ),
+                    duration: const Duration(seconds: 2),
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+
+        final bool finiteH = constraints.maxHeight.isFinite;
+
+        // ✅ FIX: never force minHeight = Infinity (causes "BoxConstraints forces an infinite height")
+        return SingleChildScrollView(
+          child: finiteH
+              ? ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: children,
+                  ),
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: children,
+                ),
+        );
+      },
     );
   }
 
@@ -518,7 +557,6 @@ class _CameraTileLargeState extends State<_CameraTileLarge> {
       borderRadius: BorderRadius.circular(12),
       child: Stack(
         children: [
-          // Aspect ratio area with nice animation + hero
           AnimatedContainer(
             duration: const Duration(milliseconds: 220),
             curve: Curves.easeInOut,
@@ -531,7 +569,7 @@ class _CameraTileLargeState extends State<_CameraTileLarge> {
               ),
             ),
           ),
-          // Top controls bar (ratio + fullscreen)
+
           Positioned(
             left: 8,
             right: 8,
@@ -544,7 +582,8 @@ class _CameraTileLargeState extends State<_CameraTileLarge> {
                     ButtonSegment<bool>(value: true, label: Text('16:9')),
                   ],
                   selected: {wide169},
-                  onSelectionChanged: (s) => setState(() => wide169 = s.first),
+                  onSelectionChanged: (s) =>
+                      setState(() => wide169 = s.first),
                 ),
                 const Spacer(),
                 FilledButton.tonalIcon(
@@ -555,7 +594,7 @@ class _CameraTileLargeState extends State<_CameraTileLarge> {
               ],
             ),
           ),
-          // Subtle border
+
           Positioned.fill(
             child: IgnorePointer(
               child: DecoratedBox(
@@ -633,7 +672,7 @@ class _AspectCameraSurface extends StatelessWidget {
   final double ratio;
   final bool front;
   final VoidCallback onFlip;
-  final bool big; // for fullscreen
+  final bool big;
 
   const _AspectCameraSurface({
     required this.ratio,
@@ -653,7 +692,6 @@ class _AspectCameraSurface extends StatelessWidget {
   }
 }
 
-// Core demo card used inside aspect-ratio surface
 class _DemoCameraCard extends StatefulWidget {
   final bool front;
   final VoidCallback onFlip;
@@ -700,18 +738,18 @@ class _DemoCameraCardState extends State<_DemoCameraCard>
 
     return Stack(
       children: [
-        // 3D flip content
         AnimatedBuilder(
           animation: _flip,
           builder: (context, _) {
-            final showingFront = _flip.value < 0.5 ? widget.front : !widget.front;
+            final showingFront =
+                _flip.value < 0.5 ? widget.front : !widget.front;
             final t = _flip.value;
-            final angle = t * pi; // 0..π
+            final angle = t * pi;
 
             return Transform(
               alignment: Alignment.center,
               transform: Matrix4.identity()
-                ..setEntry(3, 2, 0.0015) // perspective
+                ..setEntry(3, 2, 0.0015)
                 ..rotateY(angle),
               child: _CameraFace(
                 label: showingFront ? 'FRONT' : 'BACK',
@@ -724,10 +762,8 @@ class _DemoCameraCardState extends State<_DemoCameraCard>
           },
         ),
 
-        // Scanlines shimmer overlay
         const _ScanlinesOverlay(),
 
-        // Flip button (top-right)
         Positioned(
           right: 8,
           top: 8,
@@ -742,13 +778,14 @@ class _DemoCameraCardState extends State<_DemoCameraCard>
           ),
         ),
 
-        // Small status chip (bottom-left)
         Positioned(
           left: 8,
           bottom: 8,
           child: Chip(
             avatar: const Icon(Icons.videocam, size: 16),
-            label: Text(widget.front ? 'Front camera (demo)' : 'Rear camera (demo)'),
+            label: Text(widget.front
+                ? 'Front camera (demo)'
+                : 'Rear camera (demo)'),
           ),
         ),
       ],
@@ -760,7 +797,8 @@ class _CameraFace extends StatelessWidget {
   final String label;
   final Color bg;
   final Color accent;
-  const _CameraFace({required this.label, required this.bg, required this.accent});
+  const _CameraFace(
+      {required this.label, required this.bg, required this.accent});
 
   @override
   Widget build(BuildContext context) {
@@ -781,7 +819,6 @@ class _CameraFace extends StatelessWidget {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          // Subtle gradient (like a screen)
           DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(
@@ -796,12 +833,12 @@ class _CameraFace extends StatelessWidget {
               ),
             ),
           ),
-          // Center text
           Center(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.videocam, size: 42, color: accent.withValues(alpha: 0.9)),
+                Icon(Icons.videocam,
+                    size: 42, color: accent.withValues(alpha: 0.9)),
                 const SizedBox(height: 6),
                 Text(
                   label,
@@ -880,14 +917,12 @@ class _ScanlinesPainter extends CustomPainter {
       ..color = Colors.black.withValues(alpha: 0.06)
       ..strokeWidth = 1;
 
-    // Horizontal scanlines moving slowly
     const spacing = 6.0;
-    final offset = shift * spacing * 10; // move
+    final offset = shift * spacing * 10;
     for (double y = -offset; y < size.height + spacing; y += spacing) {
       canvas.drawLine(Offset(0, y), Offset(size.width, y), paint);
     }
 
-    // Soft vignette
     final vignette = Paint()
       ..shader = RadialGradient(
         colors: [

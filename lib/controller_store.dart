@@ -93,6 +93,7 @@ String canonicalToPsLabel(String canonical) {
 /// Keys used in the Hive 'controller' box.
 class _CK {
   static const profile   = 'profile';      // String (e.g., 'PS5 (DualSense)')
+  static const flavor    = 'flavor';       // String: 'auto' | 'psLike' | 'xboxLike' | 'logitechLike'
   static const invertY   = 'invertY';      // bool
   static const deadzone  = 'deadzone';     // double (0.0..0.3)
   static const connected = 'connected';    // bool
@@ -188,6 +189,7 @@ class ControllerStore {
 
   // ===== Convenience getters =====
   String get profile   => getProfile();
+  String get flavorRaw => getFlavorRaw();
   bool   get invertY   => getInvertY();
   double get deadzone  => getDeadzone();
   bool   get connected => isConnected();
@@ -205,7 +207,21 @@ class ControllerStore {
     await _box.put(_CK.profile, value);
   }
 
-  // ---------- Invert Y ----------
+    // ---------- Controller flavor (auto/ps/xbox/logitech) ----------
+  /// Stored as a string so this file doesn't depend on GamepadService.
+  /// Expected values: 'auto', 'psLike', 'xboxLike', 'logitechLike'.
+  String getFlavorRaw({String fallback = 'auto'}) {
+    final v = _box.get(_CK.flavor);
+    if (v is String && v.trim().isNotEmpty) return v.trim();
+    return fallback;
+  }
+
+  Future<void> setFlavorRaw(String value) async {
+    final normalized = value.trim();
+    await _box.put(_CK.flavor, normalized.isEmpty ? 'auto' : normalized);
+  }
+
+// ---------- Invert Y ----------
   bool getInvertY({bool fallback = false}) {
     final v = _box.get(_CK.invertY);
     if (v is bool) return v;

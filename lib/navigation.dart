@@ -2,7 +2,6 @@
 import 'package:flutter/material.dart';
 
 // Keep no-op callbacks for backward compatibility.
-// (They’re unused now, but we keep the signature stable.)
 void _noop() {}
 void _noopSet(bool _) {}
 
@@ -12,12 +11,16 @@ class NavigationBarApp extends StatelessWidget {
   final String mode;
   final VoidCallback onToggleMode;
 
-  // Kept for API compatibility, but nav no longer manages connection state.
+  // Controller state passed from main
   final bool jsConnected;
+
+  // Opens the bottom sheet config
   final VoidCallback onOpenController;
 
-  // Kept for API compatibility; not used in the nav anymore.
+  // Toggle connection (main.dart already checks hardware)
   final VoidCallback onToggleControllerConnection;
+
+  // Optional direct setter (also wired from main.dart)
   final ValueChanged<bool> onSetControllerConnected;
 
   const NavigationBarApp({
@@ -28,12 +31,14 @@ class NavigationBarApp extends StatelessWidget {
     required this.onToggleMode,
     required this.jsConnected,
     required this.onOpenController,
-    this.onToggleControllerConnection = _noop, // no-op now
-    this.onSetControllerConnected = _noopSet,  // no-op now
+    this.onToggleControllerConnection = _noop,
+    this.onSetControllerConnected = _noopSet,
   });
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+
     return AppBar(
       title: const Text('Electric Tractor'),
       actions: [
@@ -61,12 +66,43 @@ class NavigationBarApp extends StatelessWidget {
           ),
         ),
 
-        // Mode chip
-        const SizedBox(width: 8),
-        _ModeChip(mode: mode, onTap: onToggleMode),
         const SizedBox(width: 8),
 
-        // Simple controller button (opens config only; no connect/disconnect here)
+        // ✅ MODE CHIP (tap)
+        _ModeChip(mode: mode, onTap: onToggleMode),
+
+        const SizedBox(width: 8),
+
+        // ✅ MODE BUTTON (explicit) — in case you want a clear button too
+        TextButton.icon(
+          onPressed: onToggleMode,
+          icon: const Icon(Icons.swap_horiz, size: 18),
+          label: const Text('Mode'),
+        ),
+
+        const SizedBox(width: 8),
+
+        // ✅ CONNECT / DISCONNECT BUTTON
+        // Uses the callback from main.dart (which does hardware gating)
+        FilledButton.tonalIcon(
+          onPressed: () {
+            // Prefer the existing toggle handler if provided.
+            // If you want to force using the setter, swap these lines.
+            onToggleControllerConnection();
+
+            // Alternative:
+            // onSetControllerConnected(!jsConnected);
+          },
+          icon: Icon(
+            jsConnected ? Icons.link_off : Icons.link,
+            size: 18,
+          ),
+          label: Text(jsConnected ? 'Disconnect' : 'Connect'),
+        ),
+
+        const SizedBox(width: 8),
+
+        // ✅ CONTROLLER SETTINGS BUTTON (kept)
         Stack(
           clipBehavior: Clip.none,
           children: [
@@ -75,8 +111,6 @@ class NavigationBarApp extends StatelessWidget {
               icon: const Icon(Icons.videogame_asset),
               onPressed: onOpenController,
             ),
-            // Keep a tiny status dot for visual hint,
-            // but it’s just reflecting jsConnected passed from main.
             Positioned(
               right: 6,
               top: 6,
@@ -88,7 +122,8 @@ class NavigationBarApp extends StatelessWidget {
                   shape: BoxShape.circle,
                   boxShadow: [
                     BoxShadow(
-                      color: (jsConnected ? Colors.green : Colors.red).withOpacity(0.5),
+                      color: (jsConnected ? Colors.green : Colors.red)
+                          .withOpacity(0.5),
                       blurRadius: 6,
                       spreadRadius: 0.5,
                     ),

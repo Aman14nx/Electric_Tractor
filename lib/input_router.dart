@@ -29,6 +29,11 @@ class InputRouter {
   VoidCallback? _pressedListener;
   bool _started = false;
 
+  // ---- Debounce / de-dupe ----
+  String? _lastUiLabel;
+  DateTime _lastUiLabelAt = DateTime.fromMillisecondsSinceEpoch(0);
+  static const Duration _minGap = Duration(milliseconds: 120);
+
   Future<void> start() async {
     if (_started) return;
     _started = true;
@@ -36,18 +41,30 @@ class InputRouter {
     // Initial load of bindings.
     _refreshBindingsFromStore();
 
-    // Listen to UI labels from GamepadService.lastPressed (works with your current structure).
+    // Listen to UI labels from GamepadService.lastPressed
     _pressedListener = () {
       final label = GamepadService.instance.lastPressed.value;
       if (label == null) return;
+
+      // ✅ De-dupe repeated same label events (button held / repeated notifier updates)
+      final now = DateTime.now();
+      if (_lastUiLabel == label && now.difference(_lastUiLabelAt) < _minGap) {
+        return;
+      }
+      _lastUiLabel = label;
+      _lastUiLabelAt = now;
+
       final canonical = _canonicalFromUiLabel(label);
       if (canonical == null) return;
+
       _handleRawButton(canonical);
     };
     GamepadService.instance.lastPressed.addListener(_pressedListener!);
 
-    // Watch mapping changes in Hive (via ControllerStore.listenable).
-    _boxListenable = ControllerStore.instance.listenable(keys: const ['mapping']);
+    // ✅ Watch mapping changes in Hive (ControllerStore.listenable).
+    // 🔥 IMPORTANT: Do NOT use _CK here (it's private to controller_store.dart).
+    // Also, don't use const with non-const values.
+    _boxListenable = ControllerStore.instance.listenable(keys: ['mapping']);
     _storeListener = _refreshBindingsFromStore;
     _boxListenable!.addListener(_storeListener!);
   }
@@ -80,19 +97,20 @@ class InputRouter {
     } catch (e) {
       // ignore: avoid_print
       print('[InputRouter] Failed to refresh bindings: $e');
+      _bindings = InputBindings.defaults(); // ✅ safe fallback
     }
   }
 
   void _handleRawButton(String canonicalBtn) {
     final action = _bindings.actionForButton(canonicalBtn);
     if (action == null) return;
+
     _actionCtrl.add(action);
     lastAction.value = action;
   }
 
   /// Convert PS-style label (e.g., '× (Cross)', '○ (Circle)', 'D-Pad ↑')
-  /// into our canonical key ('X', 'CIRCLE', 'DPAD_UP', ...).
-  /// This path uses the HUD label and keeps your existing structure.
+  /// into canonical key ('X', 'CIRCLE', 'DPAD_UP', ...).
   String? _canonicalFromUiLabel(String label) {
     final up = label
         .replaceAll('—', '-') // normalize dashes
@@ -103,15 +121,16 @@ class InputRouter {
 
     // Shapes (handle symbols and words)
     if (up.contains('TRIANGLE') || up.contains('△')) return 'TRIANGLE';
-    if (up.contains('CIRCLE')   || up.contains('○') || up == 'O') return 'CIRCLE';
-    if (up.contains('SQUARE')   || up.contains('□')) return 'SQUARE';
-    if (up.contains('CROSS')    || up.contains('×') || up == 'X') return 'X';
+    if (up.contains('CIRCLE') || up.contains('○') || up == 'O') return 'CIRCLE';
+    if (up.contains('SQUARE') || up.contains('□')) return 'SQUARE';
+    if (up.contains('CROSS') || up.contains('×') || up == 'X') return 'X';
 
     // D-Pad word forms
-    if (up.contains('D-PAD UP')    || up.contains('DPAD UP')    || up == 'UP')    return 'DPAD_UP';
-    if (up.contains('D-PAD DOWN')  || up.contains('DPAD DOWN')  || up == 'DOWN')  return 'DPAD_DOWN';
-    if (up.contains('D-PAD LEFT')  || up.contains('DPAD LEFT')  || up == 'LEFT')  return 'DPAD_LEFT';
+    if (up.contains('D-PAD UP') || up.contains('DPAD UP') || up == 'UP') return 'DPAD_UP';
+    if (up.contains('D-PAD DOWN') || up.contains('DPAD DOWN') || up == 'DOWN') return 'DPAD_DOWN';
+    if (up.contains('D-PAD LEFT') || up.contains('DPAD LEFT') || up == 'LEFT') return 'DPAD_LEFT';
     if (up.contains('D-PAD RIGHT') || up.contains('DPAD RIGHT') || up == 'RIGHT') return 'DPAD_RIGHT';
+
     // D-Pad arrow forms
     if (up.contains('D-PAD ↑') || up.contains('DPAD ↑')) return 'DPAD_UP';
     if (up.contains('D-PAD ↓') || up.contains('DPAD ↓')) return 'DPAD_DOWN';
@@ -130,7 +149,7 @@ class InputRouter {
 
     // System buttons
     if (up.contains('OPTIONS') || up == 'MENU' || up == 'START') return 'OPTIONS';
-    if (up.contains('SHARE')   || up == 'VIEW' || up == 'SELECT') return 'SHARE';
+    if (up.contains('SHARE') || up == 'VIEW' || up == 'SELECT') return 'SHARE';
     if (up == 'PS' || up == 'HOME' || up == 'GUIDE' || up.contains('PS BUTTON')) return 'PS';
 
     return null;
