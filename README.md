@@ -1,4 +1,5 @@
 # Electric_Tractor APP demo ui
+<img width="640" height="659" alt="t5" src="https://github.com/user-attachments/assets/bc278ee4-14e9-43b9-9feb-321ff980bd67" />
 
 # 🚜 Smart Tractor Remote Control UI
 
@@ -75,4 +76,4 @@ This prototype allows full teleoperation, safety monitoring, and real-time visua
 1. **Install Flutter**
    ```bash
    flutter doctor
-
+<img width="1572" height="744" alt="t2" src="https://github.com/user-attachments/assets/343cf204-1188-46ce-bb4a-13caed1ef33d" />
